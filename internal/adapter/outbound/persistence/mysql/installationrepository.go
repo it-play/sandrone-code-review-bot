@@ -6,6 +6,7 @@ import (
 
 	"github.com/it-play/sandrone-code-review-bot/internal/adapter/outbound/persistence/mysql/mapper"
 	"github.com/it-play/sandrone-code-review-bot/internal/adapter/outbound/persistence/mysql/model"
+	"github.com/it-play/sandrone-code-review-bot/internal/core/access"
 	"github.com/it-play/sandrone-code-review-bot/internal/core/installation"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -45,7 +46,11 @@ func (r *InstallationRepository) UpsertRepository(ctx context.Context, entry ins
 
 func (r *InstallationRepository) Repositories(ctx context.Context) ([]installation.Repository, error) {
 	var entries []model.Repository
-	if err := r.database.WithContext(ctx).Order("owner ASC, name ASC").Find(&entries).Error; err != nil {
+	err := r.database.WithContext(ctx).
+		Where("LOWER(owner) <> ?", access.BlockedLogin).
+		Order("owner ASC, name ASC").
+		Find(&entries).Error
+	if err != nil {
 		return nil, fmt.Errorf("저장소 목록을 읽지 못했습니다: %w", err)
 	}
 	repositories := make([]installation.Repository, 0, len(entries))
