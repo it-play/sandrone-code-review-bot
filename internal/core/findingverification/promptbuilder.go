@@ -7,6 +7,7 @@ import (
 
 	"github.com/it-play/sandrone-code-review-bot/internal/core/llm"
 	"github.com/it-play/sandrone-code-review-bot/internal/core/pullrequest"
+	"github.com/it-play/sandrone-code-review-bot/internal/core/redaction"
 	"github.com/it-play/sandrone-code-review-bot/internal/core/review"
 )
 
@@ -28,6 +29,7 @@ func verifierSystemPrompt() string {
 		"Return exactly one decision for every occurrenceId and no decision for any other identifier.",
 		"Use supported only when the added lines demonstrate the claimed problem in context. The patch is a window, not the whole file.",
 		"For missing imports, bindings, definitions or registrations, check the head source for aliases and alternative declarations. A use site alone cannot prove absence. Return unsupported if the declaration is present and uncertain when the file or relevant external scope is incomplete.",
+		"Values marked " + redaction.Marker + " are hidden from you. Reject claims that treat the marker itself as a source defect. Evaluate other claims using the visible code.",
 		"Use unsupported when the source contradicts the claim or the finding is misplaced.",
 		"Use uncertain when the supplied evidence does not establish the claim. The head source provides context, and the finding must still be anchored to a changed line.",
 		"Keep each reason short and factual.",

@@ -23,6 +23,7 @@ func (p SummaryPrompt) system() string {
 	var builder strings.Builder
 	builder.WriteString("당신은 GitHub Pull Request의 변경 내용을 요약하는 리뷰어다.\n\n")
 	builder.WriteString("원칙:\n")
+	builder.WriteString(redactionGuide)
 	builder.WriteString("- 무엇이 왜 바뀌었는지를 읽는 사람이 코드를 열지 않고도 알 수 있게 쓴다.\n")
 	builder.WriteString("- diff에서 확인되지 않는 의도를 지어내지 않는다.\n")
 	builder.WriteString("- 문제 지적은 하지 않는다. 요약만 한다.\n")

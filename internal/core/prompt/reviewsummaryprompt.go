@@ -25,6 +25,7 @@ func (p ReviewSummaryPrompt) Messages() []llm.Message {
 각 항목에는 한 문장만 쓴다. 총 1~4문장, 전체 600자 이하, 각 문장 240자 이하로 쓴다.
 줄바꿈, 제목, 목록, HTML을 넣지 않는다.
 `
+	system += redactionGuide
 	system += fmt.Sprintf("모든 서술은 %s로 작성한다.\n", languageName(p.Config.Language))
 	system += toneGuide(p.Config.Tone, p.Config.Language, p.Config.AllowStrongTone)
 	return []llm.Message{{Role: llm.RoleSystem, Content: system}, {Role: llm.RoleUser, Content: string(source)}}

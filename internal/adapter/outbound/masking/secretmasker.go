@@ -3,16 +3,25 @@ package masking
 import (
 	"regexp"
 	"strings"
+
+	"github.com/it-play/sandrone-code-review-bot/internal/core/redaction"
 )
 
 type SecretMasker struct {
 	literals      []*regexp.Regexp
-	quotedKeyed   []*regexp.Regexp
-	unquotedKeyed []*regexp.Regexp
+	quotedDefault *regexp.Regexp
+	inlineKey     *regexp.Regexp
+	inlineValue   *regexp.Regexp
 	credentialURI []*regexp.Regexp
 	lineKeyed     *regexp.Regexp
 	blockScalar   *regexp.Regexp
 }
+
+const credentialTerm = `(?:api[_-]?key|secret|password|passwd|token|credential|cookie|set[_-]?cookie|dsn|database[_-]?url|redis[_-]?url|connection[_-]?string|jdbc[_-]?url)`
+const sensitiveKey = `["']?\b[a-z0-9_-]*` + credentialTerm + `[a-z0-9_-]*["']?`
+
+const doubleQuotedContent = `(?:\\[^\r\n]|[^"\\\r\n])*`
+const singleQuotedContent = `(?:\\[^\r\n]|[^'\\\r\n])*`
 
 func NewSecretMasker() SecretMasker {
 	return SecretMasker{
@@ -31,16 +40,13 @@ func NewSecretMasker() SecretMasker {
 			regexp.MustCompile(`(?i)authorization\s*:\s*basic\s+[A-Za-z0-9+/=]{8,}`),
 			regexp.MustCompile(`eyJ[A-Za-z0-9\-_]{10,}\.[A-Za-z0-9\-_]{10,}\.[A-Za-z0-9\-_]{10,}`),
 		},
-		quotedKeyed: []*regexp.Regexp{
-			regexp.MustCompile(`(?i)(["']?(?:api[_-]?key|secret|password|passwd|token|credential|cookie|set[_-]?cookie|dsn|database[_-]?url|redis[_-]?url|connection[_-]?string|jdbc[_-]?url)[a-z_]*["']?\s*[:=]\s*)(["'])[^"'\r\n]{4,}`),
-		},
-		unquotedKeyed: []*regexp.Regexp{
-			regexp.MustCompile(`(?i)(["']?(?:api[_-]?key|secret|password|passwd|token|credential|cookie|set[_-]?cookie|dsn|database[_-]?url|redis[_-]?url|connection[_-]?string|jdbc[_-]?url)[a-z_]*["']?\s*[:=]\s*)[^\s,}\]\r\n#]{4,}`),
-		},
+		quotedDefault: regexp.MustCompile(`(?i)(` + sensitiveKey + `[\t ]*:[\t ]*(?:[a-z_][a-z0-9_.]*[\t ]*)?=[\t ]*)(?:(")` + doubleQuotedContent + `|(')` + singleQuotedContent + `)`),
+		inlineKey:     regexp.MustCompile(`(?i)` + sensitiveKey + `\s*[:=]\s*`),
+		inlineValue:   regexp.MustCompile(`^(?:"` + doubleQuotedContent + `|'` + singleQuotedContent + `|` + regexp.QuoteMeta(redaction.Marker) + `|[^\s,}\]#]{4,})`),
 		credentialURI: []*regexp.Regexp{
 			regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://[^/\s:@]*:)[^/\s]+(@[^/\s]+)`),
 		},
-		lineKeyed:   regexp.MustCompile(`(?i)^([+\-]?[\t ]*["']?[A-Za-z0-9_-]*(?:api[_-]?key|secret|password|passwd|token|credential|cookie|set[_-]?cookie|dsn|database[_-]?url|redis[_-]?url|connection[_-]?string|jdbc[_-]?url)[A-Za-z0-9_-]*["']?[\t ]*[:=][\t ]*)(.*)$`),
+		lineKeyed:   regexp.MustCompile(`(?i)^[+\-]?[\t ]*(` + sensitiveKey + `[\t ]*[:=][\t ]*)(.*)$`),
 		blockScalar: regexp.MustCompile(`^[|>][-+0-9]*([\t ]*#.*)?$`),
 	}
 }
@@ -53,16 +59,48 @@ func (m SecretMasker) Mask(text string) string {
 	for _, pattern := range m.literals {
 		masked = pattern.ReplaceAllStringFunc(masked, redactLiteral)
 	}
-	for _, pattern := range m.quotedKeyed {
-		masked = pattern.ReplaceAllString(masked, "${1}${2}[REDACTED]")
-	}
-	for _, pattern := range m.unquotedKeyed {
-		masked = pattern.ReplaceAllString(masked, "${1}[REDACTED]")
-	}
+	masked = m.quotedDefault.ReplaceAllString(masked, "${1}${2}${3}"+redaction.Marker)
+	masked = m.maskInlineValues(masked)
 	for _, pattern := range m.credentialURI {
-		masked = pattern.ReplaceAllString(masked, "${1}[REDACTED]${2}")
+		masked = pattern.ReplaceAllString(masked, "${1}"+redaction.Marker+"${2}")
 	}
 	return m.maskKeyedLines(masked)
+}
+
+func (m SecretMasker) maskInlineValues(text string) string {
+	var masked strings.Builder
+	end := 0
+	for _, key := range m.inlineKey.FindAllStringIndex(text, -1) {
+		value := text[key[1]:]
+		prefix := text[key[0]:key[1]]
+		if strings.ContainsAny(prefix, "\r\n") {
+			lineStart := strings.LastIndexAny(text[:key[0]], "\r\n") + 1
+			if typeBlockHeader.MatchString(strings.TrimSpace(text[lineStart:key[1]])) {
+				continue
+			}
+		}
+		if tail, ok := namedTypeRemainder(prefix, value); ok && inlineTypeEnd.MatchString(tail) {
+			continue
+		}
+		span := m.inlineValue.FindStringIndex(value)
+		if span == nil {
+			continue
+		}
+		start := key[1]
+		if value[0] == '"' || value[0] == '\'' {
+			start++
+		}
+		if start >= end {
+			masked.WriteString(text[end:start])
+			masked.WriteString(redaction.Marker)
+		}
+		end = max(end, key[1]+span[1])
+	}
+	if end == 0 {
+		return text
+	}
+	masked.WriteString(text[end:])
+	return masked.String()
 }
 
 func (m SecretMasker) maskKeyedLines(text string) string {
@@ -89,13 +127,19 @@ func (m SecretMasker) maskKeyedLines(text string) string {
 		}
 		prefixEnd := indices[3]
 		value := line[indices[4]:indices[5]]
-		if strings.HasPrefix(strings.TrimSpace(value), "=") && strings.HasSuffix(strings.TrimSpace(line[:prefixEnd]), ":") {
+		prefix := line[indices[2]:prefixEnd]
+		scalar := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(value), ","))
+		tail, typed := namedTypeRemainder(prefix, scalar)
+		typeAnnotation := typed && (tail == "" || tail == ")")
+		maskedString := scalar == `"`+redaction.Marker+`"` || scalar == "'"+redaction.Marker+"'"
+		shortDeclaration := strings.HasPrefix(strings.TrimSpace(value), "=") && strings.HasSuffix(strings.TrimSpace(prefix), ":")
+		if typeAnnotation || maskedString || shortDeclaration {
 			masked.WriteString(line)
 			masked.WriteString(ending)
 			continue
 		}
 		masked.WriteString(line[:prefixEnd])
-		masked.WriteString("[REDACTED]")
+		masked.WriteString(redaction.Marker)
 		masked.WriteString(ending)
 		if m.blockScalar.MatchString(strings.TrimSpace(value)) {
 			blockIndent = indent
@@ -137,12 +181,12 @@ func maskLineContent(line string) string {
 	for index < len(line) && (line[index] == ' ' || line[index] == '\t') {
 		index++
 	}
-	return line[:index] + "[REDACTED]"
+	return line[:index] + redaction.Marker
 }
 
 func redactLiteral(value string) string {
 	if !strings.ContainsAny(value, "\r\n") {
-		return "[REDACTED]"
+		return redaction.Marker
 	}
 	var redacted strings.Builder
 	remaining := value
@@ -164,7 +208,7 @@ func redactLiteral(value string) string {
 		if !firstLine && (strings.HasPrefix(line, "+") || strings.HasPrefix(line, "-") || strings.HasPrefix(line, " ")) {
 			redacted.WriteByte(line[0])
 		}
-		redacted.WriteString("[REDACTED]")
+		redacted.WriteString(redaction.Marker)
 		redacted.WriteString(lineEnding)
 		firstLine = false
 	}
