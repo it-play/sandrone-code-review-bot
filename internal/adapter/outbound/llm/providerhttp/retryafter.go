@@ -1,4 +1,4 @@
-package openaicompat
+package providerhttp
 
 import (
 	"encoding/json"

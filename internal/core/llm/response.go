@@ -1,15 +1,18 @@
 package llm
 
+import "encoding/json"
+
 type Response struct {
-	Content        string
-	ToolCalls      []ToolCall
-	Provider       string
-	Model          string
-	ModelLabel     string
-	FinishReason   string
-	Usage          Usage
-	ToolExecutions int
-	ReviewedItems  int
+	Content          string
+	ToolContinuation json.RawMessage `json:"-"`
+	ToolCalls        []ToolCall
+	Provider         string
+	Model            string
+	ModelLabel       string
+	FinishReason     string
+	Usage            Usage
+	ToolExecutions   int
+	ReviewedItems    int
 }
 
 func (r Response) NeedsToolExecution() bool {

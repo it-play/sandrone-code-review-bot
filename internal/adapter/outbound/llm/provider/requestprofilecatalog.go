@@ -12,6 +12,13 @@ func RequestProfileFor(providerName string, model string) RequestProfile {
 	baseModel, _, _ := strings.Cut(normalizedModel, ":")
 
 	switch normalizedProvider + "/" + baseModel {
+	case "foundry/claude-haiku-5-5":
+		return RequestProfile{
+			ReasoningEffort:       "medium",
+			ReasoningTokenReserve: 4096,
+			OutputTokenLimit:      128000,
+			StructuredOutput:      true,
+		}
 	case "flash-next/flash-next":
 		return RequestProfile{
 			Temperature:      float64Value(0),

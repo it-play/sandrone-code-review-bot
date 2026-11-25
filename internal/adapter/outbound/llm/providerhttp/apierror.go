@@ -1,4 +1,4 @@
-package openaicompat
+package providerhttp
 
 import (
 	"bytes"
@@ -76,13 +76,18 @@ func parseCloudflareErrors(raw json.RawMessage) (string, string) {
 
 func parseErrorDetail(raw json.RawMessage) (string, string) {
 	var detail struct {
+		Type    json.RawMessage `json:"type"`
 		Code    json.RawMessage `json:"code"`
 		Message json.RawMessage `json:"message"`
 	}
 	if err := json.Unmarshal(raw, &detail); err != nil {
 		return "", ""
 	}
-	return normalizeErrorCode(detail.Code), parseErrorMessage(detail.Message)
+	code := normalizeErrorCode(detail.Code)
+	if code == "" {
+		code = normalizeErrorCode(detail.Type)
+	}
+	return code, parseErrorMessage(detail.Message)
 }
 
 func normalizeErrorCode(raw json.RawMessage) string {

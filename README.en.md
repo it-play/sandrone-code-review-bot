@@ -126,7 +126,9 @@ Review settings and instruction files are read from the PR's source branch. For 
 
 A single review can leave up to 25 inline comments. For large PRs, each model receives a batch of outstanding files sized to its input and output limits. Completed files are skipped when a review resumes. Usage limits or temporary outages at external AI services can delay a review. The results identify any files that could not be reviewed.
 
-Setting `FLASH_NEXT_API_KEY` enables [Flash Next](https://jeb.https.gsmsv.site/models/flash-next/docs) after Groq and Gemini. It supports file reads and one concurrent request for reviews, summaries, replies, and text editing. Private code is sent only if the operator explicitly adds `flash-next` to `SANDRONE_PRIVATE_CODE_PROVIDERS`.
+Set the GitHub Actions repository secret `FOUNDRY_API_KEY` to the Microsoft Foundry resource key to enable Claude Haiku 5.5 (deployment `claude-haiku-5-5`, provider `foundry`) on the next deployment. The chain tries it after Groq and before Gemini. For local use, set the environment variable of the same name. To allow private repositories, add `foundry` to `SANDRONE_PRIVATE_CODE_PROVIDERS`.
+
+Setting `FLASH_NEXT_API_KEY` enables [Flash Next](https://jeb.https.gsmsv.site/models/flash-next/docs) after Gemini. It supports file reads and one concurrent request for reviews, summaries, replies, and text editing. Private code is sent only if the operator explicitly adds `flash-next` to `SANDRONE_PRIVATE_CODE_PROVIDERS`.
 
 ## Tone presets
 

@@ -11,8 +11,19 @@ func NewCatalog() Catalog {
 	verifiedRoles := supportedRoles()
 	promptContractRoles := supportedPromptContractRoles()
 	return Catalog{
-		order: []string{"groq", "gemini", "flash-next", "openrouter", "nvidia", "local", "mistral", "cloudflare-glm", "cloudflare-gemma"},
+		order: []string{"groq", "foundry", "gemini", "flash-next", "openrouter", "nvidia", "local", "mistral", "cloudflare-glm", "cloudflare-gemma"},
 		descriptors: map[string]Descriptor{
+			"foundry": {
+				Name:           "foundry",
+				Model:          "claude-haiku-5-5",
+				DisplayName:    "Claude Haiku 5.5",
+				BaseURL:        "https://foundry-softwareteam-internally.services.ai.azure.com/anthropic",
+				APIKeyEnv:      "FOUNDRY_API_KEY",
+				Optional:       true,
+				Capability:     llm.Capability{ToolCalling: true, JSONMode: true},
+				Profile:        llm.ProviderProfile{Roles: verifiedRoles, PublicDataAllowed: true},
+				MaxPromptChars: 600000,
+			},
 			"flash-next": {
 				Name:           "flash-next",
 				Model:          "flash-next",

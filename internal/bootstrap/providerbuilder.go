@@ -1,6 +1,7 @@
 package bootstrap
 
 import (
+	"github.com/it-play/sandrone-code-review-bot/internal/adapter/outbound/llm/foundry"
 	"github.com/it-play/sandrone-code-review-bot/internal/adapter/outbound/llm/openaicompat"
 	"github.com/it-play/sandrone-code-review-bot/internal/adapter/outbound/llm/provider"
 	"github.com/it-play/sandrone-code-review-bot/internal/core/port/outbound"
@@ -19,26 +20,16 @@ func buildProviders(config Config) []outbound.Provider {
 			continue
 		}
 		requestProfile := provider.RequestProfileFor(descriptor.Name, entry.Model)
-		capability := descriptor.Capability
+		descriptor.Model = entry.Model
+		descriptor.Profile.PrivateCodeAllowed = entry.PrivateCodeAllowed
 		if override := requestProfile.Capability; override != nil {
-			capability = *override
+			descriptor.Capability = *override
 		}
-		profile := descriptor.Profile
-		profile.PrivateCodeAllowed = entry.PrivateCodeAllowed
-		providers = append(providers, openaicompat.NewClient(
-			descriptor.Name,
-			entry.Model,
-			descriptor.DisplayName,
-			entry.BaseURL,
-			entry.APIKey,
-			capability,
-			profile,
-			requestProfile,
-			descriptor.MaxPromptChars,
-			descriptor.MaxConcurrency,
-			descriptor.Headers,
-			config.RequestTimeout,
-		))
+		newClient := openaicompat.NewClient
+		if name == "foundry" {
+			newClient = foundry.NewClient
+		}
+		providers = append(providers, newClient(descriptor, requestProfile, entry.BaseURL, entry.APIKey, config.RequestTimeout))
 	}
 	return providers
 }

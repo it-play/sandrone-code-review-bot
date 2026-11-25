@@ -487,9 +487,10 @@ func (c *Chain) attempt(ctx context.Context, candidate outbound.Provider, reques
 			break
 		}
 		messages = append(messages, llm.Message{
-			Role:      llm.RoleAssistant,
-			Content:   response.Content,
-			ToolCalls: response.ToolCalls,
+			Role:             llm.RoleAssistant,
+			Content:          response.Content,
+			ToolCalls:        response.ToolCalls,
+			ToolContinuation: response.ToolContinuation,
 		})
 		for _, call := range response.ToolCalls {
 			toolExecutions++
