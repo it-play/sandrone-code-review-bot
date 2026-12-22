@@ -7,6 +7,7 @@ import (
 
 	gh "github.com/google/go-github/v90/github"
 	inboundcommand "github.com/it-play/sandrone-code-review-bot/internal/adapter/inbound/command"
+	"github.com/it-play/sandrone-code-review-bot/internal/core/access"
 	"github.com/it-play/sandrone-code-review-bot/internal/core/installation"
 	"github.com/it-play/sandrone-code-review-bot/internal/core/job"
 	"github.com/it-play/sandrone-code-review-bot/internal/core/port/outbound"
@@ -182,7 +183,7 @@ func (r *EventRouter) saveRepository(ctx context.Context, installationID int64, 
 		owner = repository.GetOwner().GetLogin()
 		name = repository.GetName()
 	}
-	if owner == "" || name == "" {
+	if owner == "" || name == "" || access.IsBlockedLogin(owner) {
 		return nil
 	}
 	entry := installation.Repository{

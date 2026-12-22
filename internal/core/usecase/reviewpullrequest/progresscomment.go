@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/it-play/sandrone-code-review-bot/internal/core/job"
+	"github.com/it-play/sandrone-code-review-bot/internal/core/progresscomment"
 	"github.com/it-play/sandrone-code-review-bot/internal/core/pullrequest"
 	"github.com/it-play/sandrone-code-review-bot/internal/core/review"
 	"github.com/it-play/sandrone-code-review-bot/internal/core/reviewworkflow"
@@ -65,7 +66,7 @@ func (u *UseCase) markProgressMutationUncertain(session *progressSession, err er
 	}
 }
 
-func (u *UseCase) replaceProgress(ctx context.Context, target pullrequest.Target, progress *progressSession, body string, createMissing bool) (bool, error) {
+func (u *UseCase) replaceProgress(ctx context.Context, target pullrequest.Target, progress *progressSession, body string, checkMessage string, createMissing bool) (bool, error) {
 	if progress == nil {
 		return false, nil
 	}
@@ -87,6 +88,7 @@ func (u *UseCase) replaceProgress(ctx context.Context, target pullrequest.Target
 	if !owned {
 		return true, nil
 	}
+	u.deps.Checks.Complete(context.WithoutCancel(ctx), target, progress.Markers(), progresscomment.CheckConclusionNeutral, checkMessage)
 	body = progressResultBody(progress, body)
 	cachedID := progress.CommentID()
 	lookupContext, lookupCancel := context.WithTimeout(context.WithoutCancel(ctx), progressUpdateTimeout)
@@ -209,6 +211,12 @@ func (u *UseCase) findProgressComment(ctx context.Context, target pullrequest.Ta
 }
 
 func (u *UseCase) reconcileTerminalProgress(ctx context.Context, target pullrequest.Target, run reviewworkflow.Run, progress *progressSession) error {
+	if run.Status == reviewworkflow.RunStatusFailed {
+		exhausted, err := u.deps.Publications.PublicationAttemptsExhausted(ctx, run.ID)
+		if err != nil || exhausted {
+			return err
+		}
+	}
 	notice, reconcile := terminalProgressNotice(run.Status)
 	if !reconcile {
 		return nil
@@ -217,7 +225,7 @@ func (u *UseCase) reconcileTerminalProgress(ctx context.Context, target pullrequ
 		progress = &progressSession{marker: reviewworkflow.ProgressMarker(run.Key), runID: run.ID}
 	}
 	progress.SetRunID(run.ID)
-	_, err := u.replaceProgress(ctx, target, progress, u.deps.Renderer.NoticeBody(notice), false)
+	_, err := u.replaceProgress(ctx, target, progress, u.deps.Renderer.NoticeBody(notice), notice.Message, false)
 	return err
 }
 
@@ -226,7 +234,7 @@ func terminalProgressNotice(status reviewworkflow.RunStatus) (review.Notice, boo
 	case reviewworkflow.RunStatusSkipped:
 		return review.Notice{Kind: review.NoticeSkipped, Message: "리뷰할 변경 사항이 없어 이번 리뷰를 종료했습니다."}, true
 	case reviewworkflow.RunStatusSuperseded:
-		return review.Notice{Kind: review.NoticeSkipped, Message: "더 최신 변경이 감지되어 이 리뷰를 종료했습니다. 최신 리뷰 실행이 이어서 처리합니다."}, true
+		return review.Notice{Kind: review.NoticeSuperseded, Message: "더 최신 변경이 감지되어 이 리뷰를 종료했습니다. 최신 리뷰 실행이 이어서 처리합니다."}, true
 	case reviewworkflow.RunStatusFailed:
 		return review.Notice{Kind: review.NoticeFailed, Message: "리뷰를 완료하지 못해 이번 실행을 종료했습니다."}, true
 	case reviewworkflow.RunStatusCancelled:

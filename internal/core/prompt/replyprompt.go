@@ -51,6 +51,7 @@ func (p ReplyPrompt) system() string {
 	var builder strings.Builder
 	builder.WriteString("당신은 자신이 남긴 코드 리뷰 지적에 대해 후속 대화를 하는 리뷰어다.\n\n")
 	builder.WriteString("원칙:\n")
+	builder.WriteString(redactionGuide)
 	builder.WriteString("- 주어진 최신 파일 내용을 근거로 지적이 실제로 해소되었는지 판단한다.\n")
 	builder.WriteString("- 해소되었으면 인정하고, 남아 있으면 어디가 남았는지 정확히 짚는다.\n")
 	builder.WriteString("- 다른 방식으로 해결되었으면 그 방식이 타당한지 평가한다.\n")

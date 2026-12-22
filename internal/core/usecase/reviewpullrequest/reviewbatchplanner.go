@@ -25,11 +25,9 @@ type reviewBatchPlanner struct {
 	Paths             *promptPathMap
 }
 
-const toolPromptReserve = 3072
-
 const maximumDetailedFileSummaryChanges = 8
 
-func (p reviewBatchPlanner) Build(files []pullrequest.ChangedFile) (batching.Plan, setting.RepoConfig) {
+func (p *reviewBatchPlanner) Build(files []pullrequest.ChangedFile) (batching.Plan, setting.RepoConfig) {
 	config, limit := p.promptConfig()
 	plan := batching.Plan{}
 	current := make([]pullrequest.ChangedFile, 0, len(files))
@@ -54,17 +52,28 @@ func (p reviewBatchPlanner) Build(files []pullrequest.ChangedFile) (batching.Pla
 		plan.Batches = append(plan.Batches, current)
 	}
 	if p.MaxReviewBatches > 0 && len(plan.Batches) > p.MaxReviewBatches {
+		if fallbackPolicy, available := p.RoutePolicy.Fallback(); available {
+			p.RoutePolicy = fallbackPolicy
+			return p.Build(files)
+		}
 		for _, overflow := range plan.Batches[p.MaxReviewBatches:] {
 			plan.Overflow = append(plan.Overflow, overflow...)
 		}
 		plan.Batches = plan.Batches[:p.MaxReviewBatches]
+	}
+	if len(plan.Batches) > 1 {
+		var pending []pullrequest.ChangedFile
+		for _, batch := range plan.Batches {
+			pending = append(pending, batch...)
+		}
+		plan.Batches = [][]pullrequest.ChangedFile{pending}
 	}
 	return plan, config
 }
 
 func (p reviewBatchPlanner) Messages(files []pullrequest.ChangedFile, config setting.RepoConfig) []llm.Message {
 	batchPolicy := p.RoutePolicy.BatchPolicy(files, p.includeFileNotes())
-	return prompt.ReviewPrompt{
+	reviewPrompt := prompt.ReviewPrompt{
 		Context: prompt.Context{
 			PullRequest:  p.PullRequest,
 			Files:        p.maskedFiles(files),
@@ -77,7 +86,15 @@ func (p reviewBatchPlanner) Messages(files []pullrequest.ChangedFile, config set
 		ToolsAllowed:     p.ToolsAllowed,
 		IncludeFileNotes: p.includeFileNotes(),
 		MaxFindings:      batchPolicy.MaxFindings,
-	}.Messages()
+	}
+	messages := reviewPrompt.Messages()
+	if p.ProviderLimit > 0 && config.MaxPromptChars > 0 {
+		if excess := messagesSize(messages) - p.ProviderLimit; excess > 0 {
+			reviewPrompt.Context.Config.MaxPromptChars = max(1, config.MaxPromptChars-excess)
+			messages = reviewPrompt.Messages()
+		}
+	}
+	return messages
 }
 
 func (p reviewBatchPlanner) promptConfig() (setting.RepoConfig, int) {
@@ -105,11 +122,7 @@ func (p reviewBatchPlanner) promptConfig() (setting.RepoConfig, int) {
 func (p reviewBatchPlanner) fixedCost(config setting.RepoConfig) int {
 	context := prompt.Context{Config: config}
 	messages := prompt.ReviewPrompt{Context: context, Extra: p.Extra, ToolsAllowed: p.ToolsAllowed, IncludeFileNotes: p.includeFileNotes(), MaxFindings: p.RoutePolicy.maximumFindings}.Messages()
-	fixed := messagesSize(messages) - len(context.Render())
-	if p.ToolsAllowed {
-		fixed += toolPromptReserve
-	}
-	return fixed
+	return messagesSize(messages) - len(context.Render())
 }
 
 func (p reviewBatchPlanner) includeFileNotes() bool {
@@ -122,22 +135,23 @@ func (p reviewBatchPlanner) includeFileNotes() bool {
 
 func (p reviewBatchPlanner) fits(files []pullrequest.ChangedFile, config setting.RepoConfig, limit int) bool {
 	promptSize := messagesSize(p.Messages(files, config))
-	if p.RoutePolicy.ShouldSplit(files, promptSize, p.includeFileNotes()) {
+	fileNotes := p.includeFileNotes()
+	if p.RoutePolicy.ShouldSplit(files, promptSize, fileNotes) {
 		return false
 	}
-	return limit <= 0 || promptSize <= limit
+	return (limit <= 0 || promptSize <= limit) && p.RoutePolicy.fitsRoute(promptSize, p.RoutePolicy.BatchPolicy(files, fileNotes).RequiredOutputTokens)
 }
 
 func (p reviewBatchPlanner) fitSingle(file pullrequest.ChangedFile, config setting.RepoConfig, limit int) (pullrequest.ChangedFile, bool) {
-	if p.fits([]pullrequest.ChangedFile{file}, config, limit) {
-		return file, true
+	for {
+		if p.fits([]pullrequest.ChangedFile{file}, config, limit) {
+			return file, true
+		}
+		if file.Content == "" {
+			return file, false
+		}
+		file = file.WithSourceLimit(len(file.Content) / 2)
 	}
-	if file.Content == "" {
-		return file, false
-	}
-	file.Content = ""
-	file.Truncated = true
-	return file, p.fits([]pullrequest.ChangedFile{file}, config, limit)
 }
 
 func (p reviewBatchPlanner) maskedFiles(files []pullrequest.ChangedFile) []pullrequest.ChangedFile {

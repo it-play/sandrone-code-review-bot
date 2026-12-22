@@ -12,31 +12,49 @@ func RequestProfileFor(providerName string, model string) RequestProfile {
 	baseModel, _, _ := strings.Cut(normalizedModel, ":")
 
 	switch normalizedProvider + "/" + baseModel {
-	case "gemini/gemini-3.7-flash":
+	case "foundry/claude-haiku-5-5":
 		return RequestProfile{
-			ReasoningEffort:         "medium",
-			OutputTokenLimit:        65536,
-			StructuredOutputPercent: 80,
-			ForceJSONWithTools:      true,
+			ReasoningEffort:       "medium",
+			ReasoningTokenReserve: 4096,
+			OutputTokenLimit:      128000,
+			StructuredOutput:      true,
+		}
+	case "flash-next/flash-next":
+		return RequestProfile{
+			Temperature:      float64Value(0),
+			ThinkingEnabled:  boolValue(false),
+			OutputTokenLimit: 4096,
+		}
+	case "gemini/gemini-3.8-flash":
+		return RequestProfile{
+			ReasoningEffort:       "medium",
+			OutputTokenLimit:      65536,
+			ReasoningTokenReserve: 8192,
+			StructuredOutput:      true,
+			ForceJSONWithTools:    true,
 		}
 	case "groq/openai/gpt-oss-120b":
+		capability := llm.Capability{JSONMode: true}
 		return RequestProfile{
+			Capability:              &capability,
 			Temperature:             float64Value(1),
 			TopP:                    float64Value(1),
-			ReasoningEffort:         "medium",
+			ReasoningEffort:         "low",
 			ParallelToolCalls:       boolValue(false),
-			OutputTokenLimit:        2500,
+			OutputTokenLimit:        4096,
 			StructuredOutputPercent: 50,
 			UseMaxCompletionTokens:  true,
+			StructuredOutput:        true,
 		}
-	case "openrouter/z-ai/glm-5.2":
+	case "openrouter/nvidia/nemotron-3.5-super-vl":
 		return RequestProfile{
-			Temperature:             float64Value(1),
-			TopP:                    float64Value(0.95),
-			NestedReasoningEffort:   "high",
-			ExcludeReasoning:        true,
-			OutputTokenLimit:        131072,
-			StructuredOutputPercent: 50,
+			UseRequestTemperature: true,
+			ReasoningEnabled:      boolValue(false),
+			StructuredOutput:      true,
+			RequireParameters:     true,
+			ExcludeReasoning:      true,
+			OutputTokenLimit:      8192,
+			ForceJSONWithTools:    true,
 		}
 	case "nvidia/google/gemma-4-31b-it":
 		capability := llm.Capability{JSONMode: true}
@@ -56,6 +74,7 @@ func RequestProfileFor(providerName string, model string) RequestProfile {
 		}
 	case "cloudflare-glm/@cf/zai-org/glm-4.7-flash", "cloudflare-gemma/@cf/google/gemma-4-26b-a4b-it":
 		return RequestProfile{
+			ThinkingEnabled:        boolValue(false),
 			ParallelToolCalls:      boolValue(false),
 			OutputTokenLimit:       8192,
 			UseMaxCompletionTokens: true,

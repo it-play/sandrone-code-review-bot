@@ -9,6 +9,7 @@ import (
 	"github.com/it-play/sandrone-code-review-bot/internal/core/llm"
 	"github.com/it-play/sandrone-code-review-bot/internal/core/parsing"
 	"github.com/it-play/sandrone-code-review-bot/internal/core/port/outbound"
+	"github.com/it-play/sandrone-code-review-bot/internal/core/prompt"
 	"github.com/it-play/sandrone-code-review-bot/internal/core/pullrequest"
 	"github.com/it-play/sandrone-code-review-bot/internal/core/review"
 	"github.com/it-play/sandrone-code-review-bot/internal/core/reviewanalysis"
@@ -49,6 +50,7 @@ func (e *reviewUnitExecutor) execute(ctx context.Context, input reviewUnitExecut
 		result.response = response
 		result.externalCalls = externalCalls
 		result.budgetExhausted = externalCalls >= input.reviewerCallLimit
+		result.timeBudgetExhausted = result.timeBudgetExhausted || !input.request.Deadline.IsZero() && !e.deps.clock.Now().Before(input.request.Deadline)
 	}
 	restoreCheckpoint := func(unit reviewworkflow.Unit) {
 		usage = usage.Add(llm.Usage{
@@ -80,6 +82,10 @@ func (e *reviewUnitExecutor) execute(ctx context.Context, input reviewUnitExecut
 	if err != nil {
 		return fail("리뷰 실행 계획을 저장하지 못했습니다", err)
 	}
+	if len(planSnapshot.Coverage) != len(input.coverage) {
+		return fail("저장된 리뷰 범위를 복원하지 못했습니다", reviewworkflow.ErrPlanChanged)
+	}
+	copy(input.coverage, planSnapshot.Coverage)
 	for _, splitUnit := range planSnapshot.SplitUnits {
 		usage = usage.Add(llm.Usage{
 			PromptTokens:     splitUnit.PromptTokens,
@@ -97,7 +103,7 @@ func (e *reviewUnitExecutor) execute(ctx context.Context, input reviewUnitExecut
 		}
 	}
 	captureResponse()
-	workPlanner := newReviewUnitWorkPlanner(input.plan, input.coverage)
+	workPlanner := newReviewUnitWorkPlanner(input.files, input.coverage, planSnapshot.SplitUnits)
 	works, err := workPlanner.Build(planSnapshot.Leaves)
 	if err != nil {
 		return fail("저장된 리뷰 실행 계획을 복원하지 못했습니다", err)
@@ -144,10 +150,9 @@ func (e *reviewUnitExecutor) execute(ctx context.Context, input reviewUnitExecut
 		unitBudget := llm.NewScopedDurableExternalCallBudget(input.maxCalls, externalCalls, unitCallLimit, reserveExternalCall)
 		messages := llm.MaskMessages(input.planner.Messages(batch, input.promptConfig), e.deps.masker.Mask)
 		batchRequest := input.request.WithMessages(messages)
-		batchPolicy := input.planner.RoutePolicy.BatchPolicy(batch, input.includeFileNotes)
-		batchRequest.MaxOutputTokens = batchPolicy.MaxOutputTokens
-		batchRequest.RequiredOutputTokens = batchPolicy.RequiredOutputTokens
-		canSplit := workPlanner.CanSplit(work, input.planner.RoutePolicy)
+		batchRequest.ResponseSchema = prompt.ReviewOutputSchema(input.includeFileNotes)
+		window := reviewPromptWindow{planner: input.planner, config: input.config, files: batch, mask: e.deps.masker.Mask}
+		batchRequest.PlanWindow = window.plan
 		batchRequest.FailFastOnIncomplete = false
 		batchRequest.ExternalCallBudget = unitBudget
 		executor := e.toolExecutor(input.target, input.config.MaxExtraReads, input.paths)
@@ -227,7 +232,7 @@ func (e *reviewUnitExecutor) execute(ctx context.Context, input reviewUnitExecut
 			captureResponse()
 			transitionCoverage(input.coverage, unit.Hash, reviewworkflow.CoverageStatusReviewed, &finishedAt)
 			result.reviewed = append(result.reviewed, batch...)
-			e.deps.logger.Info("저장된 리뷰 unit 결과를 재사용했습니다", "target", input.target.Reference(), "batch", batchNumber, "unit", unit.OrderKey, "cross_run", claim.Reused)
+			e.deps.logger.Info("저장된 리뷰 unit 결과를 재사용했습니다", "target", input.target.Reference(), "batch", batchNumber, "unit", unit.OrderKey, "cross_run", claim.Reused, "input_changed", claim.Result.InputHash != inputHash)
 			continue
 		}
 		usage = usage.Add(claim.Result.Usage)
@@ -244,18 +249,6 @@ func (e *reviewUnitExecutor) execute(ctx context.Context, input reviewUnitExecut
 			}
 		}
 		captureResponse()
-		if input.planner.RoutePolicy.ShouldSplit(batch, messagesSize(messages), input.includeFileNotes) && canSplit && reviewUnitRefinementFitsBudget(works, externalCalls, input.reviewerCallLimit, reservedRetryCalls) {
-			refinedAt := e.deps.clock.Now()
-			children, refined, refineErr := e.refineUnit(ctx, input, workPlanner, work, claim.LeaseToken, inputHash, reviewworkflow.UnitResult{Error: "provider_capacity_refinement"}, refinedAt)
-			if refineErr != nil {
-				return fail("리뷰 unit 용량 분할을 저장하지 못했습니다", refineErr)
-			}
-			if refined {
-				works = prependReviewUnitWorks(works, children)
-				e.deps.logger.Info("프로바이더 입력·출력 용량에 맞춰 리뷰 unit을 분할했습니다", "target", input.target.Reference(), "unit", unit.OrderKey, "children", len(children))
-				continue
-			}
-		}
 
 		batchResponse, batchErr := e.deps.completer.Complete(ctx, batchRequest, executor)
 		externalCalls = unitBudget.Used()
@@ -265,6 +258,8 @@ func (e *reviewUnitExecutor) execute(ctx context.Context, input reviewUnitExecut
 			}
 			completionFailure, hasCompletionFailure := llm.AsCompletionFailure(batchErr)
 			deferredByBudget := errors.Is(batchErr, llm.ErrExternalCallBudgetExhausted) && batchResponse.Provider == ""
+			deferredByTime := errors.Is(batchErr, llm.ErrCompletionDeadline)
+			result.timeBudgetExhausted = result.timeBudgetExhausted || deferredByTime
 			maskedBatchErr := errors.New(e.deps.masker.Mask(batchErr.Error()))
 			usage = usage.Add(batchResponse.Usage)
 			toolExecutions += batchResponse.ToolExecutions
@@ -313,7 +308,7 @@ func (e *reviewUnitExecutor) execute(ctx context.Context, input reviewUnitExecut
 			}
 			unitStatus := reviewworkflow.UnitStatusFailed
 			coverageStatus := reviewworkflow.CoverageStatusFailed
-			if deferredByBudget {
+			if deferredByBudget || deferredByTime {
 				unitStatus = reviewworkflow.UnitStatusDeferred
 				coverageStatus = reviewworkflow.CoverageStatusDeferred
 			}
@@ -333,7 +328,7 @@ func (e *reviewUnitExecutor) execute(ctx context.Context, input reviewUnitExecut
 				return fail("실패한 리뷰 unit을 저장하지 못했습니다", err)
 			}
 			transitionCoverage(input.coverage, unit.Hash, coverageStatus, nil)
-			if !deferredByBudget {
+			if !deferredByBudget && !deferredByTime {
 				result.failed = append(result.failed, batch...)
 			}
 			if unitRetryable {
@@ -344,6 +339,10 @@ func (e *reviewUnitExecutor) execute(ctx context.Context, input reviewUnitExecut
 			}
 			continue
 		}
+		if batchResponse.ReviewedItems < 1 || batchResponse.ReviewedItems > len(batch) {
+			return fail("모델이 검토한 파일 범위를 확정할 수 없습니다", reviewworkflow.ErrPlanChanged)
+		}
+		batch = batch[:batchResponse.ReviewedItems]
 		usage = usage.Add(batchResponse.Usage)
 		toolExecutions += batchResponse.ToolExecutions
 		response = batchResponse
@@ -412,7 +411,7 @@ func (e *reviewUnitExecutor) execute(ctx context.Context, input reviewUnitExecut
 				"ambiguous", batchEvidenceReport.Ambiguous)
 		}
 		unitFinishedAt := e.deps.clock.Now()
-		if err := e.finishUnitCheckpoint(ctx, input.runID, input.runLease, unit.Hash, claim.LeaseToken, reviewworkflow.UnitResult{
+		completed := reviewworkflow.UnitResult{
 			Status:         reviewworkflow.UnitStatusSucceeded,
 			InputHash:      inputHash,
 			Provider:       batchResponse.Provider,
@@ -422,10 +421,19 @@ func (e *reviewUnitExecutor) execute(ctx context.Context, input reviewUnitExecut
 			Review:         batchResult,
 			ToolExecutions: batchResponse.ToolExecutions,
 			FinishedAt:     unitFinishedAt,
-		}); err != nil {
+		}
+		reviewedHash := unit.Hash
+		if len(batch) < len(work.files) {
+			var pending []reviewUnitWork
+			pending, reviewedHash, err = e.finishPrefix(ctx, input, workPlanner, work, len(batch), claim.LeaseToken, completed)
+			if err != nil {
+				return fail("검토한 파일과 남은 파일을 저장하지 못했습니다", err)
+			}
+			works = prependReviewUnitWorks(works, pending)
+		} else if err := e.finishUnitCheckpoint(ctx, input.runID, input.runLease, unit.Hash, claim.LeaseToken, completed); err != nil {
 			return fail("리뷰 unit 결과를 저장하지 못했습니다", err)
 		}
-		transitionCoverage(input.coverage, unit.Hash, reviewworkflow.CoverageStatusReviewed, &unitFinishedAt)
+		transitionCoverage(input.coverage, reviewedHash, reviewworkflow.CoverageStatusReviewed, &unitFinishedAt)
 		e.deps.logger.Info("배치 리뷰 결과",
 			"target", input.target.Reference(),
 			"batch", batchNumber,
@@ -451,6 +459,7 @@ func (e *reviewUnitExecutor) execute(ctx context.Context, input reviewUnitExecut
 		result.reviewed = append(result.reviewed, batch...)
 	}
 	result.review, result.reduced = (reviewanalysis.ResultReducer{}).Reduce(batchResults)
+	result.overviews = reviewanalysis.Overviews(batchResults)
 	captureResponse()
 	return result, nil
 }

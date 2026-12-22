@@ -104,6 +104,10 @@ func (w *WebhookInboxWorker) claimAndProcess(ctx context.Context) bool {
 }
 
 func (w *WebhookInboxWorker) process(ctx context.Context, delivery webhookinbox.Delivery) {
+	if webhook.IsBlockedPayload(delivery.Payload) {
+		w.complete(ctx, delivery)
+		return
+	}
 	if !delivery.ReceivedAt.After(w.clock.Now().Add(-webhookInboxOrphanAfter)) {
 		w.reject(ctx, delivery, fmt.Errorf("7일의 웹훅 delivery 처리 기한이 지났습니다"))
 		return

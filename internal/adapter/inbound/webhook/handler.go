@@ -43,6 +43,10 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		http.Error(writer, "서명이 올바르지 않습니다", http.StatusUnauthorized)
 		return
 	}
+	if IsBlockedPayload(payload) {
+		writer.WriteHeader(http.StatusAccepted)
+		return
+	}
 	eventType := gh.WebHookType(request)
 	deliveryID := gh.DeliveryID(request)
 	identity := webhookRequestIdentity(eventType, deliveryID, payload)

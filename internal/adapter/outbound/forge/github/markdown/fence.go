@@ -1,6 +1,10 @@
 package markdown
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/it-play/sandrone-code-review-bot/internal/core/redaction"
+)
 
 func fenceFor(content string) string {
 	longest := 0
@@ -22,6 +26,9 @@ func fenceFor(content string) string {
 }
 
 func normalizeSuggestion(content string) string {
+	if strings.Contains(content, redaction.Marker) {
+		return ""
+	}
 	trimmed := strings.TrimLeft(content, "\r\n")
 	return strings.TrimRight(trimmed, " \t\r\n")
 }

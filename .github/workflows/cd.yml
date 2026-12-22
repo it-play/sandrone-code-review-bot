@@ -17,6 +17,7 @@ on:
       - .agents/**
       - .github/ISSUE_TEMPLATE/**
       - .github/PULL_REQUEST_TEMPLATE/**
+  workflow_dispatch:
 
 concurrency:
   group: cd-${{ github.ref }}
@@ -49,6 +50,7 @@ jobs:
           WEBHOOK_SECRET: ${{ secrets.SANDRONE_WEBHOOK_SECRET }}
           MYSQL_DSN: ${{ secrets.SANDRONE_MYSQL_DSN }}
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_HOST_KEY: ${{ secrets.DEPLOY_HOST_KEY }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           DEPLOY_PASSWORD: ${{ secrets.DEPLOY_PASSWORD }}
           DASHBOARD_PASSWORD: ${{ secrets.DASHBOARD_PASSWORD }}
@@ -63,7 +65,7 @@ jobs:
         run: |
           set -euo pipefail
           missing=()
-          required=(APP_ID APP_PRIVATE_KEY WEBHOOK_SECRET MYSQL_DSN DEPLOY_HOST DEPLOY_USER DEPLOY_PASSWORD DASHBOARD_PASSWORD DASHBOARD_SESSION_SECRET GEMINI_API_KEY GROQ_API_KEY OPENROUTER_API_KEY NVIDIA_API_KEY MISTRAL_API_KEY CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID)
+          required=(APP_ID APP_PRIVATE_KEY WEBHOOK_SECRET MYSQL_DSN DEPLOY_HOST DEPLOY_HOST_KEY DEPLOY_USER DEPLOY_PASSWORD DASHBOARD_PASSWORD DASHBOARD_SESSION_SECRET GEMINI_API_KEY GROQ_API_KEY OPENROUTER_API_KEY NVIDIA_API_KEY MISTRAL_API_KEY CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID)
           for name in "${required[@]}"; do
             value="${!name:-}"
             if [ -z "${value//[[:space:]]/}" ]; then
@@ -117,6 +119,8 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           PRIVATE_CODE_PROVIDERS: ${{ vars.SANDRONE_PRIVATE_CODE_PROVIDERS }}
+          FOUNDRY_API_KEY: ${{ secrets.FOUNDRY_API_KEY }}
+          FLASH_NEXT_API_KEY: ${{ secrets.FLASH_NEXT_API_KEY }}
           DASHBOARD_PASSWORD: ${{ secrets.DASHBOARD_PASSWORD }}
           DASHBOARD_SESSION_SECRET: ${{ secrets.DASHBOARD_SESSION_SECRET }}
           METRICS_TOKEN: ${{ secrets.SANDRONE_METRICS_TOKEN }}
@@ -151,10 +155,13 @@ jobs:
           write MISTRAL_API_KEY "$MISTRAL_API_KEY"
           write CLOUDFLARE_API_TOKEN "$CLOUDFLARE_API_TOKEN"
           write CLOUDFLARE_ACCOUNT_ID "$CLOUDFLARE_ACCOUNT_ID"
+          write FOUNDRY_API_KEY "$FOUNDRY_API_KEY"
+          write FLASH_NEXT_API_KEY "$FLASH_NEXT_API_KEY"
           private_code_providers="${PRIVATE_CODE_PROVIDERS:+$PRIVATE_CODE_PROVIDERS,}local"
           write SANDRONE_PRIVATE_CODE_PROVIDERS "$private_code_providers"
           write SANDRONE_PROVIDER_COOLDOWN "15m"
-          write SANDRONE_REQUEST_TIMEOUT "5m"
+          write SANDRONE_REQUEST_TIMEOUT "3m"
+          write SANDRONE_REVIEW_TIMEOUT "30m"
           write SANDRONE_LLM_MAX_CALLS_PER_OPERATION "24"
           write SANDRONE_REVIEW_RETENTION "4320h"
           write SANDRONE_DELIVERY_RETENTION "96h"
@@ -187,6 +194,7 @@ jobs:
       - name: Deploy to Server
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_HOST_KEY: ${{ secrets.DEPLOY_HOST_KEY }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           SSHPASS: ${{ secrets.DEPLOY_PASSWORD }}
         run: |
@@ -207,13 +215,14 @@ jobs:
           bash "$deploy_root/scripts/pull_image.sh"
           bash "$deploy_root/scripts/start_application.sh"'
           encoded_script="$(printf '%s' "$remote_script" | base64 -w 0)"
+          printf '%s %s\n' "$DEPLOY_HOST" "$DEPLOY_HOST_KEY" > "$RUNNER_TEMP/sandrone-known-hosts"
           tar -czf - -C deploy scripts sandrone.env deploy.env -C "$GITHUB_WORKSPACE" compose.yaml | timeout --signal=TERM --kill-after=30s 2100s sshpass -e ssh \
             -p 22 \
             -o BatchMode=no \
             -o ConnectTimeout=30 \
             -o ServerAliveInterval=15 \
             -o ServerAliveCountMax=3 \
-            -o StrictHostKeyChecking=accept-new \
+            -o StrictHostKeyChecking=yes \
             -o "UserKnownHostsFile=$RUNNER_TEMP/sandrone-known-hosts" \
             "$DEPLOY_USER@$DEPLOY_HOST" \
             "bash -c \"\$(printf %s '$encoded_script' | base64 -d)\""

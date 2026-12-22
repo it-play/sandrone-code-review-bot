@@ -1,4 +1,4 @@
-package openaicompat
+package providerhttp
 
 import (
 	"bytes"
@@ -15,11 +15,29 @@ type apiError struct {
 }
 
 func parseAPIError(raw []byte) (string, string) {
+	for _, entry := range decodeAPIErrors(raw) {
+		code, message := entry.details()
+		if code != "" || message != "" {
+			return code, message
+		}
+	}
+	return "", ""
+}
+
+func decodeAPIErrors(raw []byte) []apiError {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		var entries []apiError
+		if err := json.Unmarshal(trimmed, &entries); err == nil {
+			return entries
+		}
+		return nil
+	}
 	var decoded apiError
 	if err := json.Unmarshal(raw, &decoded); err != nil {
-		return "", ""
+		return nil
 	}
-	return decoded.details()
+	return []apiError{decoded}
 }
 
 func (e apiError) details() (string, string) {
@@ -58,13 +76,18 @@ func parseCloudflareErrors(raw json.RawMessage) (string, string) {
 
 func parseErrorDetail(raw json.RawMessage) (string, string) {
 	var detail struct {
+		Type    json.RawMessage `json:"type"`
 		Code    json.RawMessage `json:"code"`
 		Message json.RawMessage `json:"message"`
 	}
 	if err := json.Unmarshal(raw, &detail); err != nil {
 		return "", ""
 	}
-	return normalizeErrorCode(detail.Code), parseErrorMessage(detail.Message)
+	code := normalizeErrorCode(detail.Code)
+	if code == "" {
+		code = normalizeErrorCode(detail.Type)
+	}
+	return code, parseErrorMessage(detail.Message)
 }
 
 func normalizeErrorCode(raw json.RawMessage) string {

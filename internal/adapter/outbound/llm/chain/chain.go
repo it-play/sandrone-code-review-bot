@@ -75,6 +75,7 @@ func (c *Chain) RouteCapacitiesFor(request llm.Request) []llm.RouteCapacity {
 			Provider:           candidate.Name(),
 			Model:              candidate.Model(),
 			PromptChars:        candidate.PromptLimit(),
+			ToolCalling:        candidate.Capability().ToolCalling,
 			MaxOutputTokens:    policy.MaxOutputTokens,
 			UsableOutputTokens: policy.UsableOutputTokens,
 		})
@@ -84,7 +85,7 @@ func (c *Chain) RouteCapacitiesFor(request llm.Request) []llm.RouteCapacity {
 
 func (c *Chain) PolicyHashInputs(request llm.Request) llm.PolicyHashInputs {
 	identity := llm.PolicyHashInputs{
-		Version:               "llm-routing-v5",
+		Version:               "llm-routing-v10",
 		TaskRole:              request.TaskRole,
 		DataClassification:    request.DataClassification,
 		RequestedProviders:    normalizedNames(request.Providers),
@@ -118,14 +119,32 @@ func (c *Chain) PolicyHashInputs(request llm.Request) llm.PolicyHashInputs {
 	return identity
 }
 
-func (c *Chain) Complete(ctx context.Context, request llm.Request, executor outbound.ToolExecutor) (llm.Response, error) {
+func (c *Chain) Complete(ctx context.Context, request llm.Request, executor outbound.ToolExecutor) (result llm.Response, resultErr error) {
 	if !request.TaskRole.Valid() || !request.DataClassification.Valid() {
 		return llm.Response{}, ErrRequestPolicyRequired
 	}
 	if request.ExternalCallBudget == nil {
 		return llm.Response{}, ErrExternalCallBudgetRequired
 	}
+	if !request.Deadline.IsZero() {
+		remaining := request.Deadline.Sub(c.clock.Now())
+		if remaining <= 0 {
+			return llm.Response{}, llm.ErrCompletionDeadline
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeoutCause(ctx, remaining, llm.ErrCompletionDeadline)
+		defer cancel()
+		defer func() {
+			if resultErr != nil && errors.Is(context.Cause(ctx), llm.ErrCompletionDeadline) {
+				resultErr = llm.ErrCompletionDeadline
+			}
+		}()
+	}
 	collector := &completionFailureCollector{}
+	var definitions []llm.Tool
+	if executor != nil && request.ExternalCallBudget.Remaining() >= 2 {
+		definitions = executor.Definitions()
+	}
 	routed := false
 	toolExecutions := 0
 	usage := llm.Usage{}
@@ -141,42 +160,9 @@ func (c *Chain) Complete(ctx context.Context, request llm.Request, executor outb
 			continue
 		}
 		routed = true
-		requestPolicy := candidate.RequestPolicy(request)
-		outputLimit := requestPolicy.UsableOutputTokens
-		if outputLimit <= 0 {
-			outputLimit = requestPolicy.MaxOutputTokens
-		}
-		if request.RequiredOutputTokens > 0 && outputLimit < request.RequiredOutputTokens {
-			cause := fmt.Errorf("프로바이더 출력 한도 %d token이 필요한 %d token보다 작습니다", outputLimit, request.RequiredOutputTokens)
-			collector.add(llm.CompletionAttempt{Provider: candidate.Name(), Model: candidate.Model(), Kind: llm.CompletionAttemptOutputLimit, Adaptable: true, Cause: cause})
-			c.logger.Info("출력 한도가 요청에 부족해 프로바이더를 건너뜁니다", "provider", candidate.Name(), "limit", outputLimit, "required", request.RequiredOutputTokens)
-			continue
-		}
-		var tools []llm.Tool
-		if executor != nil && candidate.Capability().ToolCalling && request.ExternalCallBudget.Remaining() >= 2 {
-			tools = executor.Definitions()
-		}
-		fits := fitsWithinTrimBudget(request.Messages, candidate.PromptLimit()-llm.ToolsSize(tools))
-		if request.RequireCompletePrompt {
-			fits = requestFits(request.Messages, tools, candidate.PromptLimit())
-		}
-		if !fits {
-			cause := fmt.Errorf("프로바이더 입력 한도 %d자를 초과했습니다", candidate.PromptLimit())
-			collector.add(llm.CompletionAttempt{Provider: candidate.Name(), Model: candidate.Model(), Kind: llm.CompletionAttemptPromptLimit, Adaptable: true, Cause: cause})
-			c.logger.Info("입력이 프로바이더 한도에 비해 너무 커서 건너뜁니다",
-				"provider", candidate.Name(), "limit", candidate.PromptLimit())
-			continue
-		}
-		release, acquired := c.acquireProvider(candidate)
-		if !acquired {
-			collector.add(llm.CompletionAttempt{Provider: candidate.Name(), Model: candidate.Model(), Kind: llm.CompletionAttemptBusy, RetryAt: c.clock.Now().Add(time.Minute), Cause: ErrNoProviderAvailable})
-			c.logger.Info("프로바이더 동시 실행 한도에 도달해 건너뜁니다", "provider", candidate.Name())
-			continue
-		}
 		coolingUntil, cooling, err := c.cooldown.EndsAt(ctx, candidate.Name())
 		if err != nil {
 			if ctx.Err() != nil {
-				release()
 				lastResponse.Usage = usage
 				lastResponse.ToolExecutions = toolExecutions
 				return lastResponse, ctx.Err()
@@ -185,11 +171,73 @@ func (c *Chain) Complete(ctx context.Context, request llm.Request, executor outb
 		}
 		if cooling {
 			collector.add(llm.CompletionAttempt{Provider: candidate.Name(), Model: candidate.Model(), Kind: llm.CompletionAttemptCooling, RetryAt: coolingUntil, Cause: ErrNoProviderAvailable})
-			release()
 			continue
 		}
+		requestPolicy := candidate.RequestPolicy(request)
+		outputLimit := requestPolicy.UsableOutputTokens
+		if outputLimit <= 0 {
+			outputLimit = requestPolicy.MaxOutputTokens
+		}
+		var tools []llm.Tool
+		if candidate.Capability().ToolCalling && request.ExternalCallBudget.Remaining() >= 2 {
+			tools = definitions
+		}
+		fits := fitsWithinTrimBudget(request.Messages, candidate.PromptLimit()-llm.ToolsSize(tools))
+		candidateRequest := request
+		candidateRequest.Tools = tools
+		windowItems := 0
+		if request.PlanWindow != nil {
+			budget := candidate.PromptLimit() - llm.ToolsSize(tools)
+			if candidate.PromptLimit() <= 0 {
+				budget = 0
+			}
+			fits = false
+			if budget > 0 || candidate.PromptLimit() <= 0 {
+				window, usable := request.PlanWindow(budget, outputLimit)
+				if usable && window.Items > 0 && requestFits(window.Messages, tools, candidate.PromptLimit()) {
+					candidateRequest.Messages = window.Messages
+					candidateRequest.FitMessages = window.FitMessages
+					candidateRequest.MaxOutputTokens = window.MaxOutputTokens
+					candidateRequest.RequiredOutputTokens = window.RequiredOutputTokens
+					windowItems = window.Items
+					fits = true
+				}
+			}
+		} else if request.RequireCompletePrompt {
+			candidateRequest.Messages, fits = fitCompletePrompt(request, request.Messages, tools, candidate.PromptLimit())
+		}
+		if !fits {
+			cause := fmt.Errorf("프로바이더 입력 한도 %d자를 초과했습니다", candidate.PromptLimit())
+			collector.add(llm.CompletionAttempt{Provider: candidate.Name(), Model: candidate.Model(), Kind: llm.CompletionAttemptPromptLimit, Adaptable: true, Cause: cause})
+			c.logger.Info("입력이 프로바이더 한도에 비해 너무 커서 건너뜁니다",
+				"provider", candidate.Name(), "limit", candidate.PromptLimit())
+			continue
+		}
+		requestPolicy = candidate.RequestPolicy(candidateRequest)
+		outputLimit = requestPolicy.UsableOutputTokens
+		if outputLimit <= 0 {
+			outputLimit = requestPolicy.MaxOutputTokens
+		}
+		if candidateRequest.RequiredOutputTokens > 0 && outputLimit < candidateRequest.RequiredOutputTokens {
+			cause := fmt.Errorf("프로바이더 출력 한도 %d token이 필요한 %d token보다 작습니다", outputLimit, candidateRequest.RequiredOutputTokens)
+			collector.add(llm.CompletionAttempt{Provider: candidate.Name(), Model: candidate.Model(), Kind: llm.CompletionAttemptOutputLimit, Adaptable: true, Cause: cause})
+			c.logger.Info("출력 한도가 요청에 부족해 프로바이더를 건너뜁니다", "provider", candidate.Name(), "limit", outputLimit, "required", candidateRequest.RequiredOutputTokens)
+			continue
+		}
+		release, acquired := c.acquireProvider(candidate)
+		if !acquired {
+			collector.add(llm.CompletionAttempt{Provider: candidate.Name(), Model: candidate.Model(), Kind: llm.CompletionAttemptBusy, RetryAt: c.clock.Now().Add(time.Minute), Cause: ErrNoProviderAvailable})
+			c.logger.Info("프로바이더 동시 실행 한도에 도달해 건너뜁니다", "provider", candidate.Name())
+			continue
+		}
+		if windowItems > 0 {
+			c.logger.Info("모델 한도에 맞춰 검토할 파일 범위를 선택했습니다",
+				"provider", candidate.Name(), "files", windowItems,
+				"prompt_bytes", llm.RequestSize(candidateRequest.Messages, tools), "prompt_limit", candidate.PromptLimit(),
+				"max_output_tokens", requestPolicy.MaxOutputTokens, "usable_output_tokens", outputLimit)
+		}
 		usedBefore := request.ExternalCallBudget.Used()
-		response, observedUsage, observedElapsed, attemptErr := c.attemptWithRetry(ctx, candidate, request, executor)
+		response, observedUsage, observedElapsed, attemptErr := c.attemptWithRetry(ctx, candidate, candidateRequest, executor)
 		invoked := request.ExternalCallBudget.Used() > usedBefore
 		usage = usage.Add(response.Usage)
 		toolExecutions += response.ToolExecutions
@@ -219,6 +267,7 @@ func (c *Chain) Complete(ctx context.Context, request llm.Request, executor outb
 			attemptErr = validateSemanticResponse(request.ResponseValidation, response.Content)
 		}
 		if attemptErr == nil {
+			response.ReviewedItems = windowItems
 			response.Usage = usage
 			response.ToolExecutions = toolExecutions
 			if len(invokedProviders) > 1 {
@@ -278,12 +327,19 @@ func (c *Chain) Complete(ctx context.Context, request llm.Request, executor outb
 			adaptable = true
 		}
 		retryAt := time.Time{}
+		if invoked && errors.Is(attemptErr, ErrIncompleteResponse) {
+			retryAt = c.markProviderCooldown(ctx, candidate, &llm.Failure{Kind: llm.FailureUnavailable, RetryAfter: time.Minute})
+		}
 		if ok {
 			outcome = string(failure.Kind)
 			status = failure.Status
+			if failure.Kind == llm.FailureInputLimit {
+				attemptKind = llm.CompletionAttemptPromptLimit
+				adaptable = true
+			}
 			if failure.Kind.TriggersCooldown() || (failure.Kind != llm.FailureAborted && failure.RetryAfter > 0) {
-				cooldownEnd := c.markProviderCooldown(ctx, candidate, failure.RetryAfter)
-				if failure.Kind == llm.FailureQuota || failure.Kind == llm.FailureRateLimited || failure.Kind == llm.FailureUnavailable {
+				cooldownEnd := c.markProviderCooldown(ctx, candidate, failure)
+				if failure.Kind == llm.FailureQuota || failure.Kind == llm.FailureRateLimited || failure.Kind == llm.FailureUnavailable || failure.Kind == llm.FailureTimeout {
 					retryAt = cooldownEnd
 				}
 			}
@@ -298,6 +354,9 @@ func (c *Chain) Complete(ctx context.Context, request llm.Request, executor outb
 		collector.add(llm.CompletionAttempt{Provider: candidate.Name(), Model: candidate.Model(), Kind: attemptKind, RetryAt: retryAt, Invoked: invoked, Adaptable: adaptable, Cause: attemptErr})
 		logFields := []any{"provider", candidate.Name(), "outcome", outcome, "status", status, "reason", reason}
 		logFields = append(logFields, providerFailureLogFields(failure)...)
+		if invoked && (outcome == "incomplete" || outcome == "invalid_json" || outcome == "invalid_semantic_response") {
+			logFields = append(logFields, responseFailureLogFields(candidateRequest, response, candidate.RequestPolicy(candidateRequest), observedElapsed)...)
+		}
 		c.logger.Warn("프로바이더 호출에 실패해 다음으로 넘어간다", logFields...)
 		release()
 		if request.FailFastOnIncomplete && errors.Is(attemptErr, ErrIncompleteResponse) {
@@ -356,7 +415,7 @@ func (c *Chain) attemptWithRetry(ctx context.Context, candidate outbound.Provide
 		}
 		lastErr = err
 		failure, ok := llm.AsFailure(err)
-		if !ok || !failure.Kind.IsTransient() || failure.RetryAfter > 0 || tryIndex == transientRetries {
+		if !ok || !failure.Kind.IsTransient() || failure.RetryAfter > 0 || tryIndex == transientRetries || request.ExternalCallBudget.Remaining() == 0 || lastAttemptElapsed >= maximumImmediateRetryElapsed || failure.Elapsed >= maximumImmediateRetryElapsed {
 			return llm.Response{Usage: usage, ToolExecutions: toolExecutions}, lastAttemptUsage, lastAttemptElapsed, err
 		}
 		c.observe(ctx, candidate, candidate.Model(), request.TaskRole, string(failure.Kind), failure.Status, lastAttemptUsage, lastAttemptElapsed, failure)
@@ -369,21 +428,24 @@ func (c *Chain) attemptWithRetry(ctx context.Context, candidate outbound.Provide
 
 func (c *Chain) attempt(ctx context.Context, candidate outbound.Provider, request llm.Request, executor outbound.ToolExecutor) (llm.Response, error) {
 	messages := append([]llm.Message{}, request.Messages...)
-	var tools []llm.Tool
-	if executor != nil && candidate.Capability().ToolCalling && request.ExternalCallBudget.Remaining() >= 2 {
-		tools = executor.Definitions()
+	tools := request.Tools
+	if request.ExternalCallBudget.Remaining() < 2 {
+		tools = nil
 	}
 	accumulated := llm.Usage{}
 	toolExecutions := 0
 	models := newCompletionModelTracker()
 	for round := 0; round < c.maxToolRounds; round++ {
-		if request.RequireCompletePrompt && !requestFits(messages, tools, candidate.PromptLimit()) {
-			return llm.Response{Usage: accumulated, ToolExecutions: toolExecutions}, ErrCompletePromptLimitExceeded
-		}
 		attempt := request
 		attempt.Messages = messages
 		attempt.Tools = tools
-		if !request.RequireCompletePrompt {
+		if request.RequireCompletePrompt {
+			fitted, fits := fitCompletePrompt(request, messages, tools, candidate.PromptLimit())
+			if !fits {
+				return llm.Response{Usage: accumulated, ToolExecutions: toolExecutions}, ErrCompletePromptLimitExceeded
+			}
+			attempt.Messages = fitted
+		} else {
 			if fitted, trimmed := trimMessages(attempt.Messages, candidate.PromptLimit()-llm.ToolsSize(tools)); trimmed {
 				attempt.Messages = fitted
 				c.logger.Warn("프로바이더 입력 한도에 맞추어 프롬프트를 줄였습니다", "provider", candidate.Name(), "limit", candidate.PromptLimit())
@@ -407,6 +469,11 @@ func (c *Chain) attempt(ctx context.Context, candidate outbound.Provider, reques
 			return models.Apply(response), nil
 		}
 		if !response.NeedsToolExecution() {
+			if !response.Completed() {
+				response.Usage = accumulated
+				response.ToolExecutions += toolExecutions
+				return models.Apply(response), nil
+			}
 			policy := candidate.RequestPolicy(request)
 			validStructuredResponse := !request.ForceJSON || validJSONObject(response.Content)
 			if validStructuredResponse {
@@ -417,14 +484,13 @@ func (c *Chain) attempt(ctx context.Context, candidate outbound.Provider, reques
 				response.ToolExecutions += toolExecutions
 				return models.Apply(response), nil
 			}
-			messages = append(messages, llm.Message{Role: llm.RoleUser, Content: "도구를 호출하지 말고 요청한 JSON 객체만 최종 응답으로 반환하세요."})
-			tools = nil
 			break
 		}
 		messages = append(messages, llm.Message{
-			Role:      llm.RoleAssistant,
-			Content:   response.Content,
-			ToolCalls: response.ToolCalls,
+			Role:             llm.RoleAssistant,
+			Content:          response.Content,
+			ToolCalls:        response.ToolCalls,
+			ToolContinuation: response.ToolContinuation,
 		})
 		for _, call := range response.ToolCalls {
 			toolExecutions++
@@ -439,15 +505,19 @@ func (c *Chain) attempt(ctx context.Context, candidate outbound.Provider, reques
 			})
 		}
 		if request.ExternalCallBudget.Remaining() < 2 {
-			tools = nil
+			break
 		}
 	}
 	final := request
-	final.Messages = messages
+	final.Messages = finalResponseMessages(messages, request.ForceJSON)
 	final.Tools = nil
-	if request.RequireCompletePrompt && !messagesFit(final.Messages, candidate.PromptLimit()) {
-		return llm.Response{Usage: accumulated, ToolExecutions: toolExecutions}, ErrCompletePromptLimitExceeded
-	} else if !request.RequireCompletePrompt {
+	if request.RequireCompletePrompt {
+		fitted, fits := fitCompletePrompt(request, final.Messages, nil, candidate.PromptLimit())
+		if !fits {
+			return llm.Response{Usage: accumulated, ToolExecutions: toolExecutions}, ErrCompletePromptLimitExceeded
+		}
+		final.Messages = fitted
+	} else {
 		if fitted, trimmed := trimMessages(final.Messages, candidate.PromptLimit()); trimmed {
 			final.Messages = fitted
 		}

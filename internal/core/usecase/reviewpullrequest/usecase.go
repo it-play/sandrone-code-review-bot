@@ -14,12 +14,14 @@ import (
 	"github.com/it-play/sandrone-code-review-bot/internal/core/leaseheartbeat"
 	"github.com/it-play/sandrone-code-review-bot/internal/core/llm"
 	"github.com/it-play/sandrone-code-review-bot/internal/core/port/outbound"
+	"github.com/it-play/sandrone-code-review-bot/internal/core/progresscomment"
 	"github.com/it-play/sandrone-code-review-bot/internal/core/publication"
 	"github.com/it-play/sandrone-code-review-bot/internal/core/pullrequest"
 	"github.com/it-play/sandrone-code-review-bot/internal/core/review"
 	"github.com/it-play/sandrone-code-review-bot/internal/core/reviewworkflow"
 	"github.com/it-play/sandrone-code-review-bot/internal/core/selection"
 	"github.com/it-play/sandrone-code-review-bot/internal/core/setting"
+	"github.com/it-play/sandrone-code-review-bot/internal/core/usecase/refinepublication"
 	"github.com/it-play/sandrone-code-review-bot/internal/core/usecase/reviewpublication"
 )
 
@@ -36,6 +38,9 @@ type UseCase struct {
 }
 
 func New(deps Dependencies) *UseCase {
+	if deps.ReviewTimeout <= 0 {
+		deps.ReviewTimeout = 30 * time.Minute
+	}
 	verifier := newFindingVerifier(findingVerifierDependencies{
 		verification: deps.Verification,
 		completer:    deps.Completer,
@@ -49,6 +54,7 @@ func New(deps Dependencies) *UseCase {
 			Publisher: deps.Publisher,
 			Receipts:  deps.Publications,
 			Ownership: deps.Runs,
+			Checks:    deps.Checks,
 			Clock:     deps.Clock,
 			Logger:    deps.Logger,
 		}),
@@ -62,9 +68,12 @@ func New(deps Dependencies) *UseCase {
 			logger:    deps.Logger,
 		}),
 		resultFinalizer: newReviewResultFinalizer(reviewResultFinalizerDependencies{
-			findings: deps.Findings,
-			verifier: verifier,
-			logger:   deps.Logger,
+			summaries: &reviewSummaryReducer{repository: deps.Summaries, completer: deps.Completer, masker: deps.Masker},
+			revisions: deps.Summaries,
+			refiner:   refinepublication.New(deps.Completer, deps.Masker, deps.Logger),
+			findings:  deps.Findings,
+			verifier:  verifier,
+			logger:    deps.Logger,
 		}),
 	}
 }
@@ -93,6 +102,9 @@ func (u *UseCase) execute(ctx context.Context, task job.ReviewJob, outcome *revi
 	progress := requestProgress(task)
 	failureResponse := llm.Response{}
 	fail := func(message string, cause error) error {
+		if errors.Is(cause, reviewworkflow.ErrPlanChanged) {
+			task.FinalAttempt = true
+		}
 		if errors.Is(cause, reviewworkflow.ErrRunSuperseded) && activeRunID != 0 && activeRunLease != "" && !publicationClaimed {
 			detail := "더 최신인 PR 상태가 현재 리뷰 실행을 대체했습니다"
 			supersedingHeadSHA := u.resolveSupersedingHeadSHA(ctx, task.Target)
@@ -104,7 +116,7 @@ func (u *UseCase) execute(ctx context.Context, task job.ReviewJob, outcome *revi
 				*outcome = reviewOutcomeOf(actualStatus)
 				return nil
 			}
-			if notifyErr := u.notify(ctx, task.Target, task, progress, review.Notice{Kind: review.NoticeSkipped, Message: "더 최신 변경이 감지되어 이 리뷰를 종료했습니다. 최신 리뷰 실행이 이어서 처리합니다."}); notifyErr != nil {
+			if notifyErr := u.notify(ctx, task.Target, task, progress, review.Notice{Kind: review.NoticeSuperseded, Message: "더 최신 변경이 감지되어 이 리뷰를 종료했습니다. 최신 리뷰 실행이 이어서 처리합니다."}); notifyErr != nil {
 				return fmt.Errorf("대체된 리뷰의 진행 코멘트를 정리하지 못했습니다: %w", errors.Join(cause, notifyErr))
 			}
 			u.save(ctx, task, startedAt, review.OutcomeSuperseded, detail, failureResponse, 0, 0, activeRunID)
@@ -112,6 +124,20 @@ func (u *UseCase) execute(ctx context.Context, task job.ReviewJob, outcome *revi
 			return nil
 		}
 		if publicationClaimed {
+			if errors.Is(cause, reviewworkflow.ErrPublicationAttemptsExhausted) {
+				detail := u.deps.Masker.Mask(cause.Error())
+				status, err := u.finishWorkflowWithOutcome(ctx, activeRunID, activeRunLease, reviewworkflow.RunStatusFailed, review.OutcomeFailed, detail, false)
+				if err != nil {
+					return errors.Join(cause, err)
+				}
+				if status == reviewworkflow.RunStatusFailed {
+					u.deps.Checks.Complete(ctx, task.Target, progress.Markers(), progresscomment.CheckConclusionNeutral, reviewworkflow.ErrPublicationAttemptsExhausted.Error())
+					*outcome = review.OutcomeFailed
+				} else {
+					*outcome = reviewOutcomeOf(status)
+				}
+				return nil
+			}
 			if task.FinalAttempt && !publicationEffectsStarted && !publicationWasResumed {
 				detail := u.deps.Masker.Mask(message + ": " + cause.Error())
 				actualStatus, finishErr := u.finishWorkflowWithOutcomeAndProgress(ctx, activeRunID, activeRunLease, reviewworkflow.RunStatusFailed, review.OutcomeFailed, detail, false, progress)
@@ -181,6 +207,9 @@ func (u *UseCase) execute(ctx context.Context, task job.ReviewJob, outcome *revi
 		if executeErr != nil && task.FinalAttempt && !publicationClaimed {
 			if _, err := u.finishWorkflowWithOutcomeAndProgress(finishContext, activeRunID, activeRunLease, reviewworkflow.RunStatusFailed, review.OutcomeFailed, u.deps.Masker.Mask(executeErr.Error()), false, progress); err != nil {
 				u.deps.Logger.Error("실패한 리뷰 실행을 종료하지 못했습니다", "run", activeRunID, "error", err)
+				if errors.Is(executeErr, reviewworkflow.ErrPlanChanged) {
+					executeErr = fmt.Errorf("리뷰 계획 충돌의 종료 상태를 저장하지 못했습니다: %w", err)
+				}
 			}
 		}
 		if err := u.deps.Runs.ReleaseRun(finishContext, activeRunID, activeRunLease, u.deps.Clock.Now()); err != nil {
@@ -250,7 +279,9 @@ func (u *UseCase) execute(ctx context.Context, task job.ReviewJob, outcome *revi
 	if maxCalls > 1 {
 		verifierCallReserve = 1
 	}
-	reviewerCallLimit := maxCalls - verifierCallReserve
+	revisionCallReserve := min(refinepublication.CallReserve, max(0, maxCalls-verifierCallReserve-1))
+	reducerCallReserve := min(summaryCallReserve, max(0, maxCalls-verifierCallReserve-revisionCallReserve-1))
+	reviewerCallLimit := maxCalls - verifierCallReserve - reducerCallReserve - revisionCallReserve
 	callBudget := llm.NewExternalCallBudget(maxCalls)
 	reviewRequest := llm.Request{
 		Temperature:           config.Temperature,
@@ -264,7 +295,7 @@ func (u *UseCase) execute(ctx context.Context, task job.ReviewJob, outcome *revi
 		FailFastOnIncomplete:  false,
 		ResponseValidation:    llm.ResponseValidation{Policy: llm.ResponseValidationReviewResult},
 	}
-	routePolicy := newReviewRoutePolicy(u.deps.Completer.RouteCapacitiesFor(reviewRequest), reviewRequest.MaxOutputTokens)
+	capacities := u.deps.Completer.RouteCapacitiesFor(reviewRequest)
 	policy := u.deps.Completer.PolicyHashInputs(reviewRequest)
 	modelPolicyHash, err := hashJSON(policy)
 	if err != nil {
@@ -309,7 +340,7 @@ func (u *UseCase) execute(ctx context.Context, task job.ReviewJob, outcome *revi
 			return nil
 		}
 		if progress != nil {
-			if notifyErr := u.notify(ctx, target, task, progress, review.Notice{Kind: review.NoticeSkipped, Message: "더 최신 변경이 감지되어 이 리뷰를 종료했습니다. 최신 리뷰 실행이 이어서 처리합니다."}); notifyErr != nil {
+			if notifyErr := u.notify(ctx, target, task, progress, review.Notice{Kind: review.NoticeSuperseded, Message: "더 최신 변경이 감지되어 이 리뷰를 종료했습니다. 최신 리뷰 실행이 이어서 처리합니다."}); notifyErr != nil {
 				return fmt.Errorf("대체된 리뷰의 진행 코멘트를 정리하지 못했습니다: %w", notifyErr)
 			}
 		}
@@ -373,7 +404,7 @@ func (u *UseCase) execute(ctx context.Context, task job.ReviewJob, outcome *revi
 			return nil
 		}
 		if progress != nil && !resumePublishing {
-			if notifyErr := u.notify(ctx, target, task, progress, review.Notice{Kind: review.NoticeSkipped, Message: "더 최신 변경이 감지되어 이 리뷰를 종료했습니다. 최신 리뷰 실행이 이어서 처리합니다."}); notifyErr != nil {
+			if notifyErr := u.notify(ctx, target, task, progress, review.Notice{Kind: review.NoticeSuperseded, Message: "더 최신 변경이 감지되어 이 리뷰를 종료했습니다. 최신 리뷰 실행이 이어서 처리합니다."}); notifyErr != nil {
 				return fmt.Errorf("대체된 리뷰의 진행 코멘트를 정리하지 못했습니다: %w", notifyErr)
 			}
 		}
@@ -402,7 +433,7 @@ func (u *UseCase) execute(ctx context.Context, task job.ReviewJob, outcome *revi
 			return nil
 		}
 		if progress != nil && !resumePublishing {
-			if notifyErr := u.notify(ctx, target, task, progress, review.Notice{Kind: review.NoticeSkipped, Message: "더 최신 변경이 감지되어 이 리뷰를 종료했습니다. 최신 리뷰 실행이 이어서 처리합니다."}); notifyErr != nil {
+			if notifyErr := u.notify(ctx, target, task, progress, review.Notice{Kind: review.NoticeSuperseded, Message: "더 최신 변경이 감지되어 이 리뷰를 종료했습니다. 최신 리뷰 실행이 이어서 처리합니다."}); notifyErr != nil {
 				return fmt.Errorf("대체된 리뷰의 진행 코멘트를 정리하지 못했습니다: %w", notifyErr)
 			}
 		}
@@ -441,6 +472,7 @@ func (u *UseCase) execute(ctx context.Context, task job.ReviewJob, outcome *revi
 	}
 	activeRunID = run.ID
 	activeRunLease = runLease
+	reviewRequest.Deadline = run.StartedAt.Add(u.deps.ReviewTimeout)
 	externalCalls := acquiredRunLease.ExternalCalls
 	if externalCalls < 0 {
 		externalCalls = 0
@@ -611,7 +643,7 @@ func (u *UseCase) execute(ctx context.Context, task job.ReviewJob, outcome *revi
 			return nil
 		}
 		if actualStatus == reviewworkflow.RunStatusSuperseded {
-			if notifyErr := u.notify(ctx, target, task, progress, review.Notice{Kind: review.NoticeSkipped, Message: "더 최신 변경이 감지되어 이 리뷰를 종료했습니다. 최신 리뷰 실행이 이어서 처리합니다."}); notifyErr != nil {
+			if notifyErr := u.notify(ctx, target, task, progress, review.Notice{Kind: review.NoticeSuperseded, Message: "더 최신 변경이 감지되어 이 리뷰를 종료했습니다. 최신 리뷰 실행이 이어서 처리합니다."}); notifyErr != nil {
 				return fmt.Errorf("대체된 리뷰의 진행 코멘트를 정리하지 못했습니다: %w", notifyErr)
 			}
 			u.save(ctx, task, startedAt, review.OutcomeSuperseded, detail, llm.Response{}, 0, 0, run.ID)
@@ -658,7 +690,12 @@ func (u *UseCase) execute(ctx context.Context, task job.ReviewJob, outcome *revi
 	}
 
 	inventory := inventoryOf(files)
-	toolsAllowed := config.MaxExtraReads > 0 && u.deps.Tools != nil
+	executor := u.unitExecutor.toolExecutor(target, config.MaxExtraReads, pathMap)
+	toolSize := 0
+	if executor != nil {
+		toolSize = llm.ToolsSize(executor.Definitions())
+	}
+	routePolicy := newReviewRoutePolicy(capacities, reviewRequest.MaxOutputTokens, toolSize)
 	planner := reviewBatchPlanner{
 		PullRequest:       request,
 		Inventory:         inventory,
@@ -667,8 +704,8 @@ func (u *UseCase) execute(ctx context.Context, task job.ReviewJob, outcome *revi
 		Config:            config,
 		Incremental:       incremental,
 		Extra:             task.Instruction,
-		ToolsAllowed:      toolsAllowed,
-		ProviderLimit:     routePolicy.promptLimit,
+		ToolsAllowed:      toolSize > 0,
+		ProviderLimit:     routePolicy.fallbackPromptLimit,
 		MaxReviewBatches:  config.Sandrone.MaxReviewBatches,
 		RoutePolicy:       routePolicy,
 		Mask:              u.deps.Masker.Mask,
@@ -685,6 +722,7 @@ func (u *UseCase) execute(ctx context.Context, task job.ReviewJob, outcome *revi
 		config:            config,
 		planner:           planner,
 		plan:              plan,
+		files:             loaded,
 		promptConfig:      promptConfig,
 		units:             units,
 		coverage:          coverage,
@@ -702,10 +740,13 @@ func (u *UseCase) execute(ctx context.Context, task job.ReviewJob, outcome *revi
 	response := unitExecution.response
 	reviewed := unitExecution.reviewed
 	failed := unitExecution.failed
-	if len(failed) > 0 && !task.FinalAttempt && !unitExecution.budgetExhausted && unitExecution.retryable {
+	if len(failed) > 0 && !task.FinalAttempt && !unitExecution.budgetExhausted && !unitExecution.timeBudgetExhausted && unitExecution.retryable {
 		retryAt := unitExecution.retryAt
 		if retryAt.IsZero() {
 			retryAt = u.deps.Clock.Now().Add(time.Minute)
+		}
+		if retryAt.After(reviewRequest.Deadline) {
+			retryAt = reviewRequest.Deadline
 		}
 		cause := fmt.Errorf("%d개 파일의 일시 실패가 남아 있습니다", len(failed))
 		u.deps.Logger.Info("일시 실패한 리뷰 unit을 사용자 실패로 처리하지 않고 재개를 예약합니다", "target", target.Reference(), "run", run.ID, "files", len(failed), "retry_at", retryAt)
@@ -728,11 +769,19 @@ func (u *UseCase) execute(ctx context.Context, task job.ReviewJob, outcome *revi
 			return nil
 		}
 		if actualStatus == reviewworkflow.RunStatusSuperseded {
-			if notifyErr := u.notify(ctx, target, task, progress, review.Notice{Kind: review.NoticeSkipped, Message: "더 최신 변경이 감지되어 이 리뷰를 종료했습니다. 최신 리뷰 실행이 이어서 처리합니다."}); notifyErr != nil {
+			if notifyErr := u.notify(ctx, target, task, progress, review.Notice{Kind: review.NoticeSuperseded, Message: "더 최신 변경이 감지되어 이 리뷰를 종료했습니다. 최신 리뷰 실행이 이어서 처리합니다."}); notifyErr != nil {
 				return fmt.Errorf("대체된 리뷰의 진행 코멘트를 정리하지 못했습니다: %w", notifyErr)
 			}
 			u.save(ctx, task, startedAt, review.OutcomeSuperseded, detail, response, 0, 0, run.ID)
 			*outcome = review.OutcomeSuperseded
+			return nil
+		}
+		if unitExecution.timeBudgetExhausted {
+			if notifyErr := u.notify(ctx, target, task, progress, review.Notice{Kind: review.NoticeUnavailable, Message: "정해진 리뷰 시간 안에서 유효한 결과를 만들지 못해 이번 리뷰를 종료합니다."}); notifyErr != nil {
+				return fmt.Errorf("시간 예산으로 종료된 리뷰를 안내하지 못했습니다: %w", notifyErr)
+			}
+			u.save(ctx, task, startedAt, review.OutcomeFailed, detail+" time_budget_exhausted=true", response, 0, 0, run.ID)
+			*outcome = review.OutcomeFailed
 			return nil
 		}
 		if len(failed) == 0 {
@@ -759,22 +808,21 @@ func (u *UseCase) execute(ctx context.Context, task job.ReviewJob, outcome *revi
 		return nil
 	}
 
-	verifierCallLimit := unitExecution.externalCalls + verifierCallReserve
-	if verifierCallLimit > maxCalls {
-		verifierCallLimit = maxCalls
-	}
-	reviewRequest.ExternalCallBudget = llm.NewScopedDurableExternalCallBudget(maxCalls, unitExecution.externalCalls, verifierCallLimit, reserveExternalCall(verifierCallLimit))
+	reviewRequest.ExternalCallBudget = llm.NewScopedDurableExternalCallBudget(maxCalls, unitExecution.externalCalls, maxCalls, reserveExternalCall(maxCalls))
 	finalizedResult, finalizationErr := u.resultFinalizer.finalize(ctx, reviewResultFinalization{
-		target:      target,
-		runID:       run.ID,
-		runLease:    runLease,
-		config:      config,
-		execution:   unitExecution,
-		request:     reviewRequest,
-		paths:       pathMap,
-		trigger:     task.Trigger,
-		incremental: incremental,
-		runStatus:   runStatus,
+		target:              target,
+		runID:               run.ID,
+		runLease:            runLease,
+		config:              config,
+		execution:           unitExecution,
+		sources:             loaded,
+		request:             reviewRequest,
+		paths:               pathMap,
+		trigger:             task.Trigger,
+		incremental:         incremental,
+		runStatus:           runStatus,
+		verifierCallReserve: verifierCallReserve,
+		reducerCallReserve:  reducerCallReserve,
 	})
 	failureResponse = finalizedResult.failureResponse
 	if finalizationErr != nil {
@@ -800,7 +848,7 @@ func (u *UseCase) execute(ctx context.Context, task job.ReviewJob, outcome *revi
 				return nil
 			}
 			u.save(ctx, task, startedAt, review.OutcomeSuperseded, detail, response, 0, 0, run.ID)
-			if notifyErr := u.notify(ctx, target, task, progress, review.Notice{Kind: review.NoticeSkipped, Message: "더 최신 변경이 감지되어 이 리뷰를 종료했습니다. 최신 리뷰 실행이 이어서 처리합니다."}); notifyErr != nil {
+			if notifyErr := u.notify(ctx, target, task, progress, review.Notice{Kind: review.NoticeSuperseded, Message: "더 최신 변경이 감지되어 이 리뷰를 종료했습니다. 최신 리뷰 실행이 이어서 처리합니다."}); notifyErr != nil {
 				return fmt.Errorf("대체된 리뷰의 진행 코멘트를 정리하지 못했습니다: %w", notifyErr)
 			}
 			*outcome = review.OutcomeSuperseded
@@ -827,7 +875,7 @@ func (u *UseCase) execute(ctx context.Context, task job.ReviewJob, outcome *revi
 			return nil
 		}
 		u.save(ctx, task, startedAt, review.OutcomeSuperseded, detail, response, 0, 0, run.ID)
-		if notifyErr := u.notify(ctx, target, task, progress, review.Notice{Kind: review.NoticeSkipped, Message: "더 최신 변경이 감지되어 이 리뷰를 종료했습니다. 최신 리뷰 실행이 이어서 처리합니다."}); notifyErr != nil {
+		if notifyErr := u.notify(ctx, target, task, progress, review.Notice{Kind: review.NoticeSuperseded, Message: "더 최신 변경이 감지되어 이 리뷰를 종료했습니다. 최신 리뷰 실행이 이어서 처리합니다."}); notifyErr != nil {
 			return fmt.Errorf("대체된 리뷰의 진행 코멘트를 정리하지 못했습니다: %w", notifyErr)
 		}
 		*outcome = review.OutcomeSuperseded
@@ -849,7 +897,7 @@ func (u *UseCase) execute(ctx context.Context, task job.ReviewJob, outcome *revi
 				return nil
 			}
 			u.save(ctx, task, startedAt, review.OutcomeSuperseded, detail, response, 0, 0, run.ID)
-			if notifyErr := u.notify(ctx, target, task, progress, review.Notice{Kind: review.NoticeSkipped, Message: "더 최신 변경이 감지되어 이 리뷰를 종료했습니다. 최신 리뷰 실행이 이어서 처리합니다."}); notifyErr != nil {
+			if notifyErr := u.notify(ctx, target, task, progress, review.Notice{Kind: review.NoticeSuperseded, Message: "더 최신 변경이 감지되어 이 리뷰를 종료했습니다. 최신 리뷰 실행이 이어서 처리합니다."}); notifyErr != nil {
 				return fmt.Errorf("대체된 리뷰의 진행 코멘트를 정리하지 못했습니다: %w", notifyErr)
 			}
 			*outcome = review.OutcomeSuperseded
@@ -877,7 +925,7 @@ func (u *UseCase) execute(ctx context.Context, task job.ReviewJob, outcome *revi
 			return nil
 		}
 		u.save(ctx, task, startedAt, review.OutcomeSuperseded, detail, response, 0, 0, run.ID)
-		if notifyErr := u.notify(ctx, target, task, progress, review.Notice{Kind: review.NoticeSkipped, Message: "더 최신 변경이 감지되어 이 리뷰를 종료했습니다. 최신 리뷰 실행이 이어서 처리합니다."}); notifyErr != nil {
+		if notifyErr := u.notify(ctx, target, task, progress, review.Notice{Kind: review.NoticeSuperseded, Message: "더 최신 변경이 감지되어 이 리뷰를 종료했습니다. 최신 리뷰 실행이 이어서 처리합니다."}); notifyErr != nil {
 			return fmt.Errorf("대체된 리뷰의 진행 코멘트를 정리하지 못했습니다: %w", notifyErr)
 		}
 		*outcome = review.OutcomeSuperseded
@@ -1000,12 +1048,8 @@ func (u *UseCase) loadSources(ctx context.Context, target pullrequest.Target, fi
 				}
 				return nil, fmt.Errorf("%s source를 읽지 못했습니다: %w", u.deps.Masker.Mask(file.Path), err)
 			}
-			content = u.deps.Masker.Mask(content)
-			if len(content) > limit {
-				content = truncateUTF8(content, limit)
-				file.Truncated = true
-			}
-			file.Content = content
+			file.Content = u.deps.Masker.Mask(content)
+			file = file.WithSourceLimit(limit)
 		}
 		loaded = append(loaded, file)
 	}
@@ -1077,7 +1121,7 @@ func (u *UseCase) resolveSupersedingHeadSHA(ctx context.Context, target pullrequ
 
 func (u *UseCase) notify(ctx context.Context, target pullrequest.Target, task job.ReviewJob, progress *progressSession, notice review.Notice) error {
 	body := u.deps.Renderer.NoticeBody(notice)
-	replaced, replaceErr := u.replaceProgress(ctx, target, progress, body, !task.Trigger.IsAutomatic())
+	replaced, replaceErr := u.replaceProgress(ctx, target, progress, body, notice.Message, !task.Trigger.IsAutomatic())
 	if replaceErr != nil {
 		return replaceErr
 	}
@@ -1109,7 +1153,7 @@ func (u *UseCase) fail(ctx context.Context, task job.ReviewJob, startedAt time.T
 
 func (u *UseCase) announce(ctx context.Context, target pullrequest.Target, task job.ReviewJob, progress *progressSession, notice review.Notice) error {
 	body := u.deps.Renderer.NoticeBody(notice)
-	replaced, replaceErr := u.replaceProgress(ctx, target, progress, body, true)
+	replaced, replaceErr := u.replaceProgress(ctx, target, progress, body, notice.Message, true)
 	if replaceErr != nil {
 		return replaceErr
 	}

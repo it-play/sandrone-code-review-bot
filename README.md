@@ -19,7 +19,7 @@ Sandrone Code Review Bot은 GitHub Pull Request의 변경 내용을 요약하고
 - 저장소의 `AGENTS.md`, `CLAUDE.md`, 기여 가이드 등을 읽고 프로젝트 규칙을 리뷰에 반영합니다.
 - 큰 PR도 여러 묶음으로 나누어 검토하고, 검토하지 못한 파일이 있으면 알려 줍니다.
 - 이미 지적한 문제와 같은 작업의 실패 안내는 다시 게시하지 않습니다.
-- 일시적인 외부 장애는 지수 백오프로 재시도합니다.
+- 일시적인 외부 장애가 발생하면 자동으로 재시도합니다.
 - 명령이나 봇 멘션으로 리뷰, 요약, 후속 답변을 요청할 수 있습니다.
 - 저장소마다 리뷰 언어, 문체, 심각도, 대상 파일을 설정할 수 있습니다.
 
@@ -119,10 +119,16 @@ sandrone:
 | `summaryPlacement`     |  `new-comment` | 요약 위치입니다. `new-comment`, `update-comment`, `pr-body` 중 하나입니다.                                         |
 | `providers`            |           전체 | 리뷰에 사용할 provider 이름 목록입니다. 비워 두면 사용 가능한 provider를 모두 허용합니다.                          |
 | `maxInstructionChars`  |        `20000` | 저장소 지침에서 읽을 수 있는 전체 문자 수입니다.                                                                   |
-| `maxReviewBatches`     |            `8` | 큰 PR을 의미 단위로 나누어 검토할 최대 횟수입니다.                                                                 |
+| `maxReviewBatches`     |            `8` | 큰 PR을 처음 나눌 검토 묶음 수의 상한입니다. `1~8`로 설정합니다.                                                                 |
 | `instructionFiles`     | 기본 지침 목록 | 읽을 지침 파일 경로와 glob 목록입니다.                                                                             |
 
-리뷰 설정과 지침 파일은 PR 출발지 브랜치의 고정된 head SHA에서 읽습니다. 예를 들어 `develop` → `main` PR이면 `develop`의 head 커밋을 기준으로 합니다. 저장소 설정으로도 비용 상한을 해제할 수 없으며 리뷰 배치는 `1~8`, 모델 출력은 최대 `8192` token, 추가 파일 읽기는 최대 `6`, 게시 finding은 전체 `25`건으로 제한됩니다.
+리뷰 설정과 지침 파일은 PR의 출발지 브랜치에서 읽습니다. 예를 들어 `develop` → `main` PR이면 검토할 `develop` 커밋의 설정을 사용합니다.
+
+한 번의 리뷰에는 최대 25개의 인라인 코멘트를 남깁니다. 큰 PR은 아직 검토하지 않은 파일부터 처리합니다. 모델이 바뀌면 그 모델의 입력·출력 한도에 맞춰 남은 파일로 묶음을 다시 구성합니다. 완료된 파일은 재시도에서도 제외합니다. 외부 AI 서비스의 사용량 제한이나 일시적인 장애로 리뷰가 지연될 수 있으며, 검토하지 못한 파일이 있으면 결과에 표시합니다.
+
+GitHub Actions의 저장소 Secret `FOUNDRY_API_KEY`에 Microsoft Foundry 리소스 키를 등록하면 다음 배포부터 Claude Haiku 5.5(배포 이름 `claude-haiku-5-5`, 공급자 이름 `foundry`)를 Groq 다음, Gemini 앞에서 사용합니다. 로컬에서는 같은 이름의 환경 변수를 설정합니다. 비공개 저장소에서 사용하려면 `SANDRONE_PRIVATE_CODE_PROVIDERS`에 `foundry`를 추가합니다.
+
+운영자가 `FLASH_NEXT_API_KEY`를 설정하면 [Flash Next](https://jeb.https.gsmsv.site/models/flash-next/docs)가 Gemini 다음 순서로 활성화됩니다. 파일 읽기 도구를 지원하고 한 번에 한 요청을 처리합니다. 리뷰·요약·답글·문체 보정에만 사용하며, 비공개 코드는 `SANDRONE_PRIVATE_CODE_PROVIDERS`에 `flash-next`를 명시해야 전송됩니다.
 
 ## 문체 프리셋
 
@@ -139,7 +145,7 @@ sandrone:
 
 `sandrone`에서는 강한 어조가 켜지면 근거가 충분한 finding 본문과 미해결 결함에 대한 답글에 한해 날 선 반문, 건조한 빈정거림, 짧은 짜증을 사용할 수 있습니다. 이런 표현의 대상도 코드와 PR로 한정되며 요약, finding 제목, 코드 suggestion에는 적용하지 않습니다.
 
-한국어 `sandrone` 프롬프트에는 짧은 인게임 표현을 화법의 리듬 참고로 포함합니다. 해당 문장을 그대로 복사하거나 원작의 인물과 사건을 리뷰에 끌어오지는 않도록 제한합니다.
+산드로네 문체는 캐릭터에서 영감을 받은 말투입니다. 원작의 대사나 인물·사건을 리뷰에 재현하지 않습니다.
 
 산드로네 문체는 다음처럼 직접 선택한 저장소에서만 사용됩니다.
 
@@ -151,6 +157,7 @@ allowStrongTone: true
 
 `sandrone`은 기본값이 아니며, 설정이 없으면 `professional` 문체를 사용합니다.
 
+요약 제목, 표, 심각도 배지도 선택한 언어로 표시되며, 안내 문구는 선택한 문체를 따릅니다.
 
 ## 라이선스
 

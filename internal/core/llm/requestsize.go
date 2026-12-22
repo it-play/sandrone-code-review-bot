@@ -9,10 +9,11 @@ const toolCallEnvelopeReserve = 48
 func MessagesSize(messages []Message) int {
 	total := requestEnvelopeReserve
 	for _, message := range messages {
-		total += len(message.Role) + len(message.Content) + len(message.ToolCallID) + messageEnvelopeReserve
+		size := len(message.Content)
 		for _, call := range message.ToolCalls {
-			total += len(call.ID) + len(call.Name) + len(call.Arguments) + len(call.ThoughtSignature) + toolCallEnvelopeReserve
+			size += len(call.ID) + len(call.Name) + len(call.Arguments) + len(call.ThoughtSignature) + toolCallEnvelopeReserve
 		}
+		total += len(message.Role) + len(message.ToolCallID) + messageEnvelopeReserve + max(size, len(message.ToolContinuation))
 	}
 	return total
 }

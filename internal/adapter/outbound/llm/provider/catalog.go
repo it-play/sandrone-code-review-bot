@@ -11,12 +11,35 @@ func NewCatalog() Catalog {
 	verifiedRoles := supportedRoles()
 	promptContractRoles := supportedPromptContractRoles()
 	return Catalog{
-		order: []string{"gemini", "nvidia", "local", "openrouter", "groq", "mistral", "cloudflare-glm", "cloudflare-gemma"},
+		order: []string{"groq", "foundry", "gemini", "flash-next", "openrouter", "nvidia", "local", "mistral", "cloudflare-glm", "cloudflare-gemma"},
 		descriptors: map[string]Descriptor{
+			"foundry": {
+				Name:           "foundry",
+				Model:          "claude-haiku-5-5",
+				DisplayName:    "Claude Haiku 5.5",
+				BaseURL:        "https://foundry-softwareteam-internally.services.ai.azure.com/anthropic",
+				APIKeyEnv:      "FOUNDRY_API_KEY",
+				Optional:       true,
+				Capability:     llm.Capability{ToolCalling: true, JSONMode: true},
+				Profile:        llm.ProviderProfile{Roles: verifiedRoles, PublicDataAllowed: true},
+				MaxPromptChars: 600000,
+			},
+			"flash-next": {
+				Name:           "flash-next",
+				Model:          "flash-next",
+				DisplayName:    "Qwen3.8 Flash Next",
+				BaseURL:        "https://jeb.https.gsmsv.site/v1",
+				APIKeyEnv:      "FLASH_NEXT_API_KEY",
+				Optional:       true,
+				Capability:     llm.Capability{ToolCalling: true},
+				Profile:        llm.ProviderProfile{Roles: promptContractRoles, PublicDataAllowed: true},
+				MaxPromptChars: 180000,
+				MaxConcurrency: 1,
+			},
 			"gemini": {
 				Name:           "gemini",
-				Model:          "gemini-3.7-flash",
-				DisplayName:    "Gemini 3.7 Flash",
+				Model:          "gemini-3.8-flash",
+				DisplayName:    "Gemini 3.8 Flash",
 				BaseURL:        "https://generativelanguage.googleapis.com/v1beta/openai",
 				APIKeyEnv:      "GEMINI_API_KEY",
 				Capability:     llm.Capability{ToolCalling: true, JSONMode: true},
@@ -35,8 +58,8 @@ func NewCatalog() Catalog {
 			},
 			"openrouter": {
 				Name:           "openrouter",
-				Model:          "z-ai/glm-5.2:free",
-				DisplayName:    "GLM 5.2",
+				Model:          "nvidia/nemotron-3.5-super-vl:free",
+				DisplayName:    "Nemotron 3.5 Super VL",
 				BaseURL:        "https://openrouter.ai/api/v1",
 				APIKeyEnv:      "OPENROUTER_API_KEY",
 				Capability:     llm.Capability{ToolCalling: true, JSONMode: true},
@@ -56,6 +79,7 @@ func NewCatalog() Catalog {
 				Capability:     llm.Capability{ToolCalling: true, JSONMode: true},
 				Profile:        llm.ProviderProfile{Roles: promptContractRoles, PublicDataAllowed: true},
 				MaxPromptChars: 180000,
+				MaxConcurrency: 1,
 			},
 			"mistral": {
 				Name:           "mistral",
@@ -74,7 +98,7 @@ func NewCatalog() Catalog {
 				BaseURL:        "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
 				APIKeyEnv:      "CLOUDFLARE_API_TOKEN",
 				AccountIDEnv:   "CLOUDFLARE_ACCOUNT_ID",
-				Capability:     llm.Capability{ToolCalling: true},
+				Capability:     llm.Capability{ToolCalling: true, JSONMode: true},
 				Profile:        llm.ProviderProfile{Roles: promptContractRoles, PublicDataAllowed: true, FailureDomain: "cloudflare-workers-ai"},
 				MaxPromptChars: 450000,
 			},
@@ -85,7 +109,7 @@ func NewCatalog() Catalog {
 				BaseURL:        "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
 				APIKeyEnv:      "CLOUDFLARE_API_TOKEN",
 				AccountIDEnv:   "CLOUDFLARE_ACCOUNT_ID",
-				Capability:     llm.Capability{ToolCalling: true},
+				Capability:     llm.Capability{ToolCalling: true, JSONMode: true},
 				Profile:        llm.ProviderProfile{Roles: promptContractRoles, PublicDataAllowed: true, FailureDomain: "cloudflare-workers-ai"},
 				MaxPromptChars: 450000,
 			},
@@ -97,7 +121,7 @@ func NewCatalog() Catalog {
 				ModelEnv:       "LOCAL_AI_MODEL",
 				Optional:       true,
 				Capability:     llm.Capability{JSONMode: true},
-				Profile:        llm.ProviderProfile{Roles: []llm.TaskRole{llm.TaskRoleSummary}, PublicDataAllowed: true, FailureDomain: "local-ai"},
+				Profile:        llm.ProviderProfile{Roles: []llm.TaskRole{llm.TaskRoleSummary, llm.TaskRoleEditor}, PublicDataAllowed: true, FailureDomain: "local-ai"},
 				MaxPromptChars: 4500,
 				MaxConcurrency: 1,
 			},
@@ -122,6 +146,7 @@ func supportedRoles() []llm.TaskRole {
 		llm.TaskRoleReviewer,
 		llm.TaskRoleVerifier,
 		llm.TaskRoleReducer,
+		llm.TaskRoleEditor,
 		llm.TaskRoleSummary,
 		llm.TaskRoleReply,
 	}
@@ -129,6 +154,7 @@ func supportedRoles() []llm.TaskRole {
 
 func supportedPromptContractRoles() []llm.TaskRole {
 	return []llm.TaskRole{
+		llm.TaskRoleEditor,
 		llm.TaskRoleReviewer,
 		llm.TaskRoleSummary,
 		llm.TaskRoleReply,
